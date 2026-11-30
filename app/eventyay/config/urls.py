@@ -2,6 +2,7 @@ import importlib
 import importlib.util
 import logging
 
+from allauth.socialaccount import app_settings as socialaccount_settings
 from django.conf import settings
 from django.conf.urls.static import static
 from django.urls import include, path, re_path
@@ -21,6 +22,7 @@ from eventyay.control.views import pages
 from eventyay.presale.views.organizer import OrganizerIndex
 from eventyay.eventyay_common.views import auth, organizer_request
 from eventyay.eventyay_common.views.custom import ConfirmEmailView, SignupView
+from eventyay.plugins.socialauth.oidc import oidc_callback, oidc_login, social_signup
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +65,10 @@ def plugin_webhook_compat_paths(module_name: str, slug: str) -> list:
 _stripe_webhook_aliases = plugin_webhook_compat_paths('eventyay_stripe', '_stripe')
 _paypal_webhook_aliases = plugin_webhook_compat_paths('eventyay_paypal', '_paypal')
 
+
+oidc_prefix = socialaccount_settings.OPENID_CONNECT_URL_PREFIX
+# If the Allauth prefix is empty, limit overrides to Eventyay's reserved IDs.
+oidc_route = f'accounts/{oidc_prefix}/<str:provider_id>/' if oidc_prefix else None
 
 base_patterns = [
     path('invite/', OrganizerIndex.as_view(), {'organizer': 'invite'}, name='invite.organizer'),
@@ -116,6 +122,23 @@ base_patterns = [
     # Override django-allauth's signup view at the same URL and name so all
     # account_signup references in the app route to our customized Jinja view.
     path('accounts/signup/', SignupView.as_view(), name='account_signup'),
+    # Guard managed OIDC callbacks and pending signups before Allauth writes accounts.
+    *(
+        [
+            path(oidc_route + 'login/', oidc_login, name='openid_connect_login'),
+            path(oidc_route + 'login/callback/', oidc_callback, name='openid_connect_callback'),
+        ] if oidc_route else [
+            re_path(
+                r'^accounts/(?P<provider_id>openid_connect|oidc-[0-9a-f]{32})/login/$',
+                oidc_login, name='openid_connect_login',
+            ),
+            re_path(
+                r'^accounts/(?P<provider_id>openid_connect|oidc-[0-9a-f]{32})/login/callback/$',
+                oidc_callback, name='openid_connect_callback',
+            ),
+        ]
+    ),
+    path('accounts/3rdparty/signup/', social_signup, name='socialaccount_signup'),
     path('accounts/', include('allauth.urls')),
     path('login/', auth.login, name='auth.login'),
     path('login/2fa/', auth.Login2FAView.as_view(), name='auth.login.2fa'),

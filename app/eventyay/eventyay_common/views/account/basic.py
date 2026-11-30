@@ -31,6 +31,7 @@ from eventyay.common.utils.language import (
     strict_match_language,
 )
 from eventyay.helpers.cookies import set_cookie_without_samesite
+from eventyay.plugins.socialauth.schemas.login_providers import is_oidc_provider_id, read_login_providers
 
 from ...navigation import get_account_navigation
 from .common import AccountMenuMixIn
@@ -52,8 +53,8 @@ def get_social_account_provider_label(user: User) -> str:
     provider_id = social_account.provider if social_account else None
     if not provider_id:
         return ''
-    if provider_id == 'openid_connect' or provider_id.startswith('oidc-'):
-        login_providers = GlobalSettingsObject().settings.get('login_providers', as_type=dict) or {}
+    if is_oidc_provider_id(provider_id):
+        login_providers = read_login_providers(GlobalSettingsObject())
         oidc = login_providers.get('openid_connect')
         if isinstance(oidc, dict) and oidc.get('provider_id', 'openid_connect') == provider_id:
             return oidc.get('display_name') or 'OpenID Connect'

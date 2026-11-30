@@ -1,18 +1,19 @@
+import json
 import logging
 from enum import StrEnum
 from urllib.parse import parse_qs, urljoin, urlparse
-from uuid import uuid4
 
 from allauth.socialaccount.adapter import get_adapter
-from allauth.socialaccount.models import SocialAccount, SocialApp
+from allauth.socialaccount.models import SocialApp
 from django.conf import settings
 from django.contrib import messages
+from django.core.exceptions import MultipleObjectsReturned
 from django.core.exceptions import ValidationError as FormValidationError
-from django.core.validators import URLValidator
 from django.db import transaction
 from django.http import HttpRequest, HttpResponse
 from django.shortcuts import redirect
 from django.urls import reverse
+from django.utils.crypto import constant_time_compare, salted_hmac
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.utils.translation import gettext_lazy as _
 from django.views.generic import TemplateView, View
@@ -23,10 +24,27 @@ from eventyay.base.settings import GlobalSettingsObject, GlobalSettingsObject_Se
 from eventyay.common.consts import KEY_SOCIAL_KEEP_LOGGED_IN
 from eventyay.control.permissions import AdministratorPermissionRequiredMixin
 
-from .schemas.login_providers import LoginProviders
+from .oidc import delete_oidc_app, save_oidc_app
+from .schemas.login_providers import LoginProviders, is_oidc_provider_id, read_login_providers
 from .schemas.oauth2_params import OAuth2Params
 
 logger = logging.getLogger(__name__)
+
+
+def normalize_login_providers(raw: object) -> dict:
+    values = raw if raw is not None else {}
+    if isinstance(values, dict):
+        values = {
+            key: {} if key in LoginProviders.model_fields and not isinstance(value, dict) else value
+            for key, value in values.items()
+        }
+    return LoginProviders.model_validate(values).model_dump()
+
+
+def configuration_revision(providers: dict) -> str:
+    # Do not expose credentials in the revision marker.
+    value = json.dumps(providers, sort_keys=True, separators=(',', ':'))
+    return salted_hmac('eventyay.socialauth.configuration', value, algorithm='sha256').hexdigest()
 
 
 class OAuthLoginView(View):
@@ -38,7 +56,7 @@ class OAuthLoginView(View):
             request.session['socialauth_next_url'] = next_url
 
         gs = GlobalSettingsObject()
-        login_providers = gs.settings.get('login_providers', as_type=dict) or {}
+        login_providers = read_login_providers(gs)
         known_providers = frozenset(LoginProviders.model_fields.keys())
         if (
             provider not in known_providers
@@ -57,11 +75,16 @@ class OAuthLoginView(View):
             request.session.pop(KEY_SOCIAL_KEEP_LOGGED_IN, None)
         client_id = provider_config.get('client_id')
         adapter = get_adapter()
-        provider_instance = adapter.get_provider(
-            request, provider_config.get('provider_id', provider), client_id=client_id,
-        )
-
-        login_url = provider_instance.get_login_url(request)
+        provider_id = provider_config.get('provider_id', provider) if provider == 'openid_connect' else provider
+        if provider == 'openid_connect' and not is_oidc_provider_id(provider_id):
+            messages.error(request, _('This login method is not available.'))
+            return redirect('auth.login')
+        try:
+            provider_instance = adapter.get_provider(request, provider_id, client_id=client_id)
+            login_url = provider_instance.get_login_url(request)
+        except (SocialApp.DoesNotExist, MultipleObjectsReturned):
+            messages.error(request, _('This login method is not available.'))
+            return redirect('auth.login')
         return redirect(login_url)
 
     @staticmethod
@@ -106,7 +129,7 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
         Validate and normalize the login providers stored in global settings.
 
         Pydantic fills in defaults for missing keys (e.g. an empty ``{}``
-        becomes the full three-provider schema). When the normalised result
+        becomes the full provider schema). When the normalised result
         differs from what is stored, it is written back so that
         ``get_context_data`` and the template see the complete provider list.
 
@@ -114,33 +137,31 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
         unchanged rather than silently overwriting with all-disabled defaults,
         which would wipe out the admin's configuration.
         """
-        GlobalSettingsObject_SettingsStore.objects.select_for_update().get_or_create(
+        row, _created = GlobalSettingsObject_SettingsStore.objects.select_for_update().get_or_create(
             key='login_providers', defaults={'value': '{}'},
         )
         self.gs.settings.flush()
-        raw = self.gs.settings.get('login_providers', as_type=dict)
         try:
-            values = raw or {}
-            if isinstance(values, dict) and not isinstance(values.get('openid_connect', {}), dict):
-                values = {**values, 'openid_connect': {}}
-            validated = LoginProviders.model_validate(values)
-        except ValidationError:
+            raw = json.loads(row.value)
+            normalized = normalize_login_providers(raw)
+        except (ValueError, ValidationError):
             logger.error('login_providers settings failed validation (not overwriting).')
             return
-        normalized = validated.model_dump()
         if raw != normalized:
             self.gs.settings.set('login_providers', normalized)
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        login_providers = self.gs.settings.get('login_providers', as_type=dict)
+        login_providers = read_login_providers(self.gs)
         context['login_providers'] = login_providers
+        context['configuration_revision'] = configuration_revision(login_providers)
         oidc = login_providers.get('openid_connect')
         if not isinstance(oidc, dict):
             oidc = {}
+        provider_id = oidc.get('provider_id', 'openid_connect')
         context['oidc_callback'] = self.request.build_absolute_uri(
-            reverse('openid_connect_callback', args=[oidc.get('provider_id') or 'openid_connect'])
-        )
+            reverse('openid_connect_callback', args=[provider_id])
+        ) if is_oidc_provider_id(provider_id) else ''
         context['any_preferred'] = any(
             p.get('state', False) and p.get('is_preferred', False)
             for p in login_providers.values() if isinstance(p, dict)
@@ -158,9 +179,16 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
     @transaction.atomic
     def save_login_providers(self, request):
         # Read the latest settings under lock before removing links for a changed issuer.
-        GlobalSettingsObject_SettingsStore.objects.select_for_update().get(key='login_providers')
+        row = GlobalSettingsObject_SettingsStore.objects.select_for_update().get(key='login_providers')
         self.gs.settings.flush()
-        login_providers = self.gs.settings.get('login_providers', as_type=dict)
+        try:
+            login_providers = normalize_login_providers(json.loads(row.value))
+        except (ValueError, ValidationError) as exc:
+            raise FormValidationError(_('Stored social login settings are invalid. Ask an administrator to repair the saved configuration before saving.')) from exc
+        if not constant_time_compare(
+            request.POST.get('configuration_revision', ''), configuration_revision(login_providers)
+        ):
+            raise FormValidationError(_('Social login settings changed. Reload the form and try again.'))
         setting_state = request.POST.get('save_credentials', '').lower()
 
         self._apply_preferred_provider(request, login_providers)
@@ -204,16 +232,21 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
         client_id_value = request.POST.get(f'{provider}_client_id', '')
         secret_value = request.POST.get(f'{provider}_secret', '')
 
+        if (
+            provider == 'openid_connect' and login_providers[provider].get('state')
+            and (client_id_value or secret_value or request.POST.get('openid_connect_issuer'))
+            and not (client_id_value and secret_value)
+        ):
+            raise FormValidationError(_('Enter both the OpenID Connect client ID and secret.'))
         if client_id_value and secret_value:
             if provider == 'openid_connect':
                 config = login_providers[provider]
                 if not config.get('state'):
                     return
-                expected = config['provider_id'] if config.get('issuer') else ''
-                if request.POST.get('previous_provider_id') != expected:
-                    raise FormValidationError(_('The issuer changed. Reload the form and try again.'))
+                save_oidc_app(config, request.POST.get('openid_connect_issuer'), client_id_value, secret_value)
                 if 'openid_connect_display_name' in request.POST:
                     config['display_name'] = request.POST['openid_connect_display_name'].strip()
+                return
             login_providers[provider]['client_id'] = client_id_value
             login_providers[provider]['secret'] = secret_value
 
@@ -222,15 +255,12 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
                 defaults={
                     'client_id': client_id_value,
                     'secret': secret_value,
-                    **self.social_app_settings(
-                        provider, request.POST.get('openid_connect_issuer'), login_providers[provider],
-                    ),
                 },
             )
 
     def update_provider_state(self, request, provider, login_providers):
         setting_state = request.POST.get(f'{provider}_login', '').lower()
-        if setting_state in [s.value for s in self.SettingState]:
+        if setting_state in (self.SettingState.ENABLED, self.SettingState.DISABLED):
             # Ensure provider dict exists
             provider_config = login_providers.setdefault(provider, {})
 
@@ -241,47 +271,25 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
                 # Clear preferred flag when disabling the provider
                 provider_config['is_preferred'] = False
                 # Remove SocialApp so the provider cannot be used via allauth URLs
-                SocialApp.objects.filter(provider=provider).delete()
+                if provider == 'openid_connect':
+                    delete_oidc_app(provider_config)
+                else:
+                    SocialApp.objects.filter(provider=provider).delete()
             else:
                 # When enabling, if we already have stored credentials, ensure SocialApp exists
                 client_id = provider_config.get('client_id')
                 secret = provider_config.get('secret')
                 if client_id and secret:
+                    if provider == 'openid_connect':
+                        save_oidc_app(provider_config, None, client_id, secret)
+                        return
                     SocialApp.objects.update_or_create(
                         provider=provider,
                         defaults={
                             'client_id': client_id,
                             'secret': secret,
-                            **self.social_app_settings(provider, None, provider_config),
                         },
                     )
-
-    def social_app_settings(self, provider, submitted_issuer, config):
-        if provider != 'openid_connect':
-            return {}
-
-        original = config.get('issuer', '')
-        issuer = original if submitted_issuer is None else submitted_issuer.strip().rstrip('/')
-        if not issuer:
-            raise FormValidationError(_('Enter the issuer URL before saving OpenID Connect credentials.'))
-        try:
-            URLValidator(schemes=['https'])(issuer)
-            parsed = urlparse(issuer)
-            parsed.port  # Reject ports outside the allowed range.
-            if parsed.username is not None or '?' in issuer or '#' in issuer:
-                raise ValueError
-        except (ValueError, FormValidationError):
-            raise FormValidationError(_('Enter a valid HTTPS issuer URL.')) from None
-
-        provider_id = config.get('provider_id', provider)
-        if original and original != issuer:
-            SocialAccount.objects.filter(provider=provider_id).delete()
-            provider_id = f'oidc-{uuid4().hex}'
-        elif not original and SocialAccount.objects.filter(provider=provider_id).exists():
-            raise FormValidationError(_('The issuer for the existing OIDC links is unknown.'))
-
-        config.update(issuer=issuer, provider_id=provider_id)
-        return {'provider_id': provider_id, 'settings': {'server_url': issuer}}
 
     def get_success_url(self) -> str:
         return reverse('plugins:socialauth:admin.global.social.auth.settings')

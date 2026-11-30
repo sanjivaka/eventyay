@@ -15,6 +15,7 @@
     </nav>
     <form action="" method="post" class="form-horizontal form-plugins">
         {% csrf_token %}
+        <input type="hidden" name="configuration_revision" value="{{ configuration_revision }}">
         {% if "success" in request.GET %}
             <div class="alert alert-success">
                 {% trans "Your changes have been saved." %}
@@ -67,7 +68,6 @@
                                             <label for="oidc-issuer" class="col-sm-3 control-label">{% trans "Issuer URL" %}</label>
                                             <div class="col-sm-9">
                                                 <input id="oidc-issuer" type="url" class="form-control" name="openid_connect_issuer" value="{{ settings.issuer }}">
-                                                <input type="hidden" name="previous_provider_id" value="{% if settings.issuer %}{{ settings.provider_id }}{% endif %}">
                                                 <p class="help-block">{% trans "Changing the issuer removes its login links. Users reconnect by verified email on their next login." %}</p>
                                                 <p>{% trans "Callback URL for the saved issuer" %}: <code>{{ oidc_callback }}</code></p>
                                             </div>

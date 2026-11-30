@@ -8,6 +8,7 @@ from eventyay.eventyay_common.services.auth_providers import (
     get_preferred_provider,
     order_login_providers,
 )
+from eventyay.plugins.socialauth.schemas.login_providers import read_login_providers
 
 register = template.Library()
 
@@ -28,7 +29,7 @@ def get_login_context(context):
     request = context.get('request')
 
     gs = global_settings_object(request) if request else GlobalSettingsObject()
-    raw_providers = gs.settings.get('login_providers', as_type=dict) or {}
+    raw_providers = read_login_providers(gs)
     oidc = raw_providers.get('openid_connect')
     ordered = order_login_providers(raw_providers)
     enabled_providers = [

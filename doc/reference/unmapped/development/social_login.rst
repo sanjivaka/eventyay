@@ -89,3 +89,16 @@ the callback URL shown in Social login settings with the new provider.
 Replacement removes the old OIDC links. Eventyay accounts remain, and returning
 users reconnect when the new provider verifies a matching account email.
 Changing credentials or the button label for the same issuer preserves links.
+
+OIDC configuration is an instance-administrator trust decision. Only configure an
+identity provider you trust to authenticate Eventyay users. Discovery and token
+requests originate from the Eventyay server; private HTTPS identity providers
+are supported. Operators who restrict outbound access should enforce this in
+network or proxy policy. The issuer identifier is stored exactly as entered
+(apart from surrounding whitespace).
+
+Existing native password login remains available, but Allauth may invalidate a
+local password when connecting a verified external email to an account without a
+verified local email address. This prevents pre-hijacked accounts. Issuer changes
+do not revoke already established sessions or restore removed account links on
+rollback.
