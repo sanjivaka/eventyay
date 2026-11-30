@@ -19,7 +19,6 @@
     {% else %}
     <form action="" method="post" class="form-horizontal form-plugins">
         {% csrf_token %}
-        <input type="hidden" name="configuration_revision" value="{{ configuration_revision }}">
         {% if "success" in request.GET %}
             <div class="alert alert-success">
                 {% trans "Your changes have been saved." %}
@@ -64,16 +63,16 @@
                                     {% endif %}
                                 </td>
                             </tr>
-                            {% if settings.state %}
+                            {% if settings.state or provider == 'openid_connect' %}
                             <tr>
                                 <td colspan="3">
                                     {% if provider == 'openid_connect' %}
                                         <div class="form-group">
                                             <label for="oidc-issuer" class="col-sm-3 control-label">{% trans "Issuer URL" %}</label>
                                             <div class="col-sm-9">
-                                                <input id="oidc-issuer" type="url" class="form-control" name="openid_connect_issuer" value="{{ settings.issuer }}">
-                                                <p class="help-block">{% trans "Changing the issuer or client ID retires the previous login links. Users can reconnect if the provider verifies their matching Eventyay email." %}</p>
-                                                <p>{% trans "Callback URL for the saved issuer" %}: <code>{{ oidc_callback }}</code></p>
+                                                <input id="oidc-issuer" type="url" class="form-control" name="openid_connect_issuer" value="{{ settings.issuer }}" {% if settings.state %}disabled{% endif %}>
+                                                {% if oidc_callback %}<p>{% trans "Callback URL" %} <code>{{ oidc_callback }}</code></p>{% endif %}
+                                                <p class="help-block">{% trans "Disable OpenID Connect before changing its issuer or client ID. Changing either switches which accounts are linked. The previous links are kept." %}</p>
                                             </div>
                                         </div>
                                         <div class="form-group">
@@ -92,7 +91,7 @@
                                             {% endif %}
                                         </label>
                                         <div class="col-sm-9">
-                                            <input type="text" class="form-control" name="{{ provider }}_client_id" value="{{ settings.client_id }}">
+                                            <input type="text" class="form-control" name="{{ provider }}_client_id" value="{{ settings.client_id }}" {% if provider == 'openid_connect' and settings.state %}disabled{% endif %}>
                                         </div>
                                     </div>
                                     <div class="form-group">

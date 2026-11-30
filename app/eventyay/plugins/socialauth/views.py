@@ -2,7 +2,6 @@ import json
 import logging
 from enum import StrEnum
 from urllib.parse import parse_qs, urljoin, urlparse
-from uuid import uuid4
 
 from allauth.socialaccount.adapter import get_adapter
 from allauth.socialaccount.models import SocialApp
@@ -14,7 +13,6 @@ from django.db import transaction
 from django.http import HttpRequest, HttpResponse
 from django.shortcuts import redirect
 from django.urls import reverse
-from django.utils.crypto import constant_time_compare, salted_hmac
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.utils.translation import gettext_lazy as _
 from django.views.generic import TemplateView, View
@@ -25,7 +23,7 @@ from eventyay.base.settings import GlobalSettingsObject, GlobalSettingsObject_Se
 from eventyay.common.consts import KEY_SOCIAL_KEEP_LOGGED_IN
 from eventyay.control.permissions import AdministratorPermissionRequiredMixin
 
-from .oidc import delete_oidc_app, save_oidc_app
+from .oidc import namespace, validate_issuer
 from .schemas.login_providers import LoginProviders, is_oidc_provider_id, read_login_providers
 from .schemas.oauth2_params import OAuth2Params
 
@@ -40,12 +38,6 @@ def normalize_login_providers(raw: object) -> dict:
     known = {key: value if isinstance(value := values.get(key), dict) else {} for key in LoginProviders.model_fields}
     validated = LoginProviders.model_validate(known).model_dump()
     return {**values, **{key: {**known[key], **config} for key, config in validated.items()}}
-
-
-def configuration_revision(providers: dict) -> str:
-    # Do not expose credentials in the revision marker.
-    value = json.dumps(providers, sort_keys=True, separators=(',', ':'))
-    return salted_hmac('eventyay.socialauth.configuration', value, algorithm='sha256').hexdigest()
 
 
 class OAuthLoginView(View):
@@ -132,10 +124,12 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
             context['invalid_login_providers'] = True
             return context
         context['login_providers'] = {key: login_providers[key] for key in LoginProviders.model_fields}
-        context['configuration_revision'] = configuration_revision(login_providers)
-        context['oidc_callback'] = self.request.build_absolute_uri(
-            reverse('openid_connect_callback', args=[login_providers['openid_connect']['provider_id']])
-        )
+        oidc = login_providers['openid_connect']
+        if oidc['issuer'] and oidc['client_id']:
+            provider_id = oidc['provider_id'] if oidc['state'] else namespace(oidc['issuer'], oidc['client_id'])
+            context['oidc_callback'] = self.request.build_absolute_uri(
+                reverse('openid_connect_callback', args=[provider_id])
+            )
         context['any_preferred'] = any(
             p.get('state', False) and p.get('is_preferred', False) for p in context['login_providers'].values()
         )
@@ -160,30 +154,15 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
             login_providers = normalize_login_providers(raw)
         except ValueError as exc:
             raise FormValidationError(_('Repair the invalid stored social login settings before saving.')) from exc
-        previous_revision = configuration_revision(login_providers)
-        if not constant_time_compare(request.POST.get('configuration_revision', ''), previous_revision):
-            raise FormValidationError(_('Social login settings changed. Reload the form and try again.'))
-        setting_state = request.POST.get('save_credentials', '').lower()
-
         self._apply_preferred_provider(request, login_providers)
-
-        for provider in LoginProviders.model_fields.keys():
-            if setting_state == self.SettingState.CREDENTIALS:
+        saving = request.POST.get('save_credentials') == self.SettingState.CREDENTIALS
+        update_oidc(request.POST, login_providers['openid_connect'], saving)
+        for provider in ('google', 'github', 'mediawiki'):
+            if saving:
                 self.update_credentials(request, provider, login_providers)
             else:
                 self.update_provider_state(request, provider, login_providers)
-
-        if configuration_revision(login_providers) != previous_revision:
-            for provider, default in normalize_login_providers(None).items():
-                if (
-                    raw
-                    and provider in raw
-                    and not isinstance(raw[provider], dict)
-                    and login_providers[provider] == default
-                ):
-                    login_providers[provider] = raw[provider]
-            login_providers['_revision'] = uuid4().hex
-            GlobalSettingsObject().settings.set('login_providers', login_providers)
+        GlobalSettingsObject().settings.set('login_providers', login_providers)
 
     def _apply_preferred_provider(self, request, login_providers):
         preferred = request.POST.get('preferred_provider', '').strip().lower()
@@ -200,9 +179,6 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
             login_providers[provider]['is_preferred'] = provider == preferred
 
     def update_credentials(self, request, provider, login_providers):
-        if provider == 'openid_connect':
-            update_oidc_credentials(request, login_providers[provider])
-            return
         client_id_value = request.POST.get(f'{provider}_client_id', '')
         secret_value = request.POST.get(f'{provider}_secret', '')
 
@@ -226,34 +202,68 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
         config['state'] = action == self.SettingState.ENABLED
         if not config['state']:
             config['is_preferred'] = False
-            if provider == 'openid_connect':
-                delete_oidc_app(config)
-            else:
-                SocialApp.objects.filter(provider=provider).delete()
+            SocialApp.objects.filter(provider=provider).delete()
         elif config['client_id'] and config['secret']:
-            if provider == 'openid_connect':
-                save_oidc_app(config, None, config['client_id'], config['secret'])
-            else:
-                SocialApp.objects.update_or_create(
-                    provider=provider, defaults={'client_id': config['client_id'], 'secret': config['secret']}
-                )
+            SocialApp.objects.update_or_create(
+                provider=provider, defaults={'client_id': config['client_id'], 'secret': config['secret']}
+            )
 
     def get_success_url(self) -> str:
         return reverse('plugins:socialauth:admin.global.social.auth.settings')
 
 
-def update_oidc_credentials(request: HttpRequest, config: dict) -> None:
-    if not config['state'] or not any(key.startswith('openid_connect_') for key in request.POST):
-        return
-    issuer = request.POST.get('openid_connect_issuer', config['issuer']).strip()
-    client_id = request.POST.get('openid_connect_client_id', config['client_id'])
-    secret = request.POST.get('openid_connect_secret', '')
-    if not (issuer or client_id or secret):
-        return
-    if not secret and issuer == config['issuer'] and client_id == config['client_id']:
-        secret = config['secret']
-    if not client_id or not secret:
-        raise FormValidationError(_('Enter both the OpenID Connect client ID and secret.'))
-    save_oidc_app(config, issuer, client_id, secret)
-    if 'openid_connect_display_name' in request.POST:
-        config['display_name'] = request.POST['openid_connect_display_name'].strip()
+def update_oidc(post, config, saving):
+    app = SocialApp.objects.filter(
+        pk=config['app_id'], provider='openid_connect', provider_id=config['provider_id']
+    ).first()
+    issuer = post.get('openid_connect_issuer', config['issuer']).strip()
+    client_id = post.get('openid_connect_client_id', config['client_id'])
+    secret = post.get('openid_connect_secret', '')
+    identity_changed = (issuer, client_id) != (config['issuer'], config['client_id'])
+    action = post.get('openid_connect_login')
+    if action == 'disabled' and (identity_changed or secret):
+        raise FormValidationError(_('Disable OpenID Connect separately before editing its credentials.'))
+    if saving:
+        if config['state'] and identity_changed:
+            raise FormValidationError(_('Disable OpenID Connect before changing the issuer or client ID.'))
+        updates = {}
+        if identity_changed or secret:
+            secret = secret or (config['secret'] if not identity_changed else '')
+            validate_oidc_credentials(issuer, client_id, secret)
+            config.update(issuer=issuer, client_id=client_id, secret=secret)
+            updates['secret'] = secret
+        if 'openid_connect_display_name' in post:
+            name = post['openid_connect_display_name'].strip() or 'OpenID Connect'
+            if len(name) > SocialApp._meta.get_field('name').max_length:
+                raise FormValidationError(_('The OpenID Connect name is too long.'))
+            config['display_name'] = name
+            updates['name'] = name
+        if app and updates:
+            SocialApp.objects.filter(pk=app.pk).update(**updates)
+    elif post.get('openid_connect_login') == 'disabled':
+        if app:
+            app.delete()
+        config.update(state=False, is_preferred=False, app_id=None)
+    elif post.get('openid_connect_login') == 'enabled' and not config['state']:
+        validate_oidc_credentials(config['issuer'], config['client_id'], config['secret'])
+        provider_id = namespace(config['issuer'], config['client_id'])
+        if get_adapter().list_apps(None, provider=provider_id):
+            raise FormValidationError(_('The OpenID Connect provider ID is already in use.'))
+        app = SocialApp.objects.create(
+            provider='openid_connect',
+            provider_id=provider_id,
+            name=config['display_name'] or 'OpenID Connect',
+            client_id=config['client_id'],
+            secret=config['secret'],
+            settings={'server_url': config['issuer']},
+        )
+        config.update(state=True, provider_id=provider_id, app_id=app.pk)
+
+
+def validate_oidc_credentials(issuer, client_id, secret):
+    validate_issuer(issuer)
+    if any(
+        not value or len(value) > SocialApp._meta.get_field(field).max_length
+        for field, value in (('client_id', client_id), ('secret', secret))
+    ):
+        raise FormValidationError(_('Enter a valid OpenID Connect client ID and secret.'))

@@ -9,7 +9,7 @@ from eventyay.eventyay_common.services.auth_providers import (
     get_preferred_provider,
     order_login_providers,
 )
-from eventyay.plugins.socialauth.oidc import get_managed_oidc_provider
+from eventyay.plugins.socialauth.oidc import get_oidc_provider
 from eventyay.plugins.socialauth.schemas.login_providers import LoginProviders, read_login_providers
 
 
@@ -36,9 +36,10 @@ def get_login_context(context):
         key: value for key, value in read_login_providers(gs).items() if key in LoginProviders.model_fields
     }
     oidc = raw_providers.get('openid_connect')
+    oidc_label = ''
     if isinstance(oidc, dict) and oidc.get('state') and oidc.get('client_id') and oidc.get('secret'):
         try:
-            get_managed_oidc_provider(request, oidc.get('provider_id', 'openid_connect'))
+            oidc_label = get_oidc_provider(request, 'openid_connect').name
         except SocialApp.DoesNotExist:
             raw_providers.pop('openid_connect')
     ordered = order_login_providers(raw_providers)
@@ -62,7 +63,7 @@ def get_login_context(context):
     return {
         'request': request,
         'enabled_providers': enabled_providers,
-        'oidc_label': oidc.get('display_name', '') if isinstance(oidc, dict) else '',
+        'oidc_label': oidc_label,
         'preferred_provider': preferred_provider,
         'can_reset': can_reset,
         'can_register': can_register,

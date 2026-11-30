@@ -74,48 +74,34 @@ IV. Generic OpenID Connect (OIDC)
 Eventyay supports OIDC-compatible identity providers (such as Keycloak) through
 Django Allauth's generic OpenID Connect provider.
 
-1. Register an OIDC client with the identity provider. The default callback for
-   a new configuration is
-   ``https://your-eventyay-domain/accounts/oidc/openid_connect/login/callback/``.
-   For a previously configured installation, use the callback URL shown in
-   Social login settings. It includes the saved provider ID.
-2. In Eventyay's admin **Social login settings**, enable **OpenID Connect**.
-3. Enter the issuer URL (for example, ``https://id.example.org/realms/example``),
-   client ID and secret, and save. Optionally customize the login button label
-   or make OIDC the preferred login method.
+1. Create an OIDC client at the identity provider. In Eventyay's admin
+   **Social login settings**, enter its HTTPS issuer URL, client ID and secret
+   while **OpenID Connect** is disabled. Save the settings.
+2. Register the callback URL displayed in Eventyay with that client. Enable
+   OpenID Connect after registering the callback.
+3. The display name and client secret can be changed at any time. Disable
+   OpenID Connect before editing the issuer or client ID, then enable it again.
+   Users in the middle of signing in during a secret rotation may need to retry. Eventyay verifies discovery and endpoint security during sign-in.
 
-Disabling the provider removes its Allauth configuration and blocks new OIDC
-logins. Native password login and other configured providers remain available.
+Changing the issuer or client ID switches to a
+different identity namespace. Existing links are retained. Entering the same
+issuer and client ID again restores links created for that pair, assuming the
+issuer and client still identify the same trusted users. If a replacement
+identity provider reuses an issuer URL, register it with a new client ID to
+isolate it from old accounts. A deployment running an earlier draft of this
+feature may have links under legacy IDs. Those links stay in the database,
+but deterministic IDs cannot recover historical associations to unknown pairs.
 
-Changing the issuer or client ID assigns a new callback URL. Register the URL
-shown in Social login settings with the identity provider. Eventyay retains the
-previous links as inactive account records and removes locally stored tokens
-for those links from the managed application. The inactive records retain
-profile claims as part of the user's account data. Re-entering the old issuer
-or client ID assigns a fresh callback URL and leaves the old links inactive.
-Changing only the secret or label preserves the active links. Credential
-changes and disabling OIDC expire pending OIDC logins and signups.
+Disabling OIDC prevents new sign-ins and expires callbacks and pending signups
+that have yet to pass their configuration check. Requests that have already
+passed that check can finish. Existing Eventyay sessions remain valid. The
+managed feature assumes the default Allauth setting with token storage disabled.
+If an operator has enabled token storage separately, deleting a SocialApp
+detaches its token references without deleting the token rows.
 
-An identity provider must send a matching email and a verified-email claim
-for Eventyay to reconnect an existing account automatically. Users at identity
-providers without that claim can still use their existing Eventyay sign-in
-method. A signup form cannot register an email already in use. If Allauth asks
-you to confirm your identity when connecting an OIDC account, restart the
-connection after confirming.
-
-OIDC configuration is an instance-administrator trust decision. Only configure an
-identity provider you trust to authenticate Eventyay users. Discovery and token
-requests originate from the Eventyay server; private HTTPS identity providers
-are supported. Operators who restrict outbound access should enforce this in
-network or proxy policy. The issuer identifier is stored exactly as entered
-(apart from surrounding whitespace).
-
-Existing native password login remains available, but Allauth may invalidate a
-local password when connecting a verified external email to an account without a
-verified local email address. This prevents pre-hijacked accounts. Existing
-sessions survive issuer changes.
-
-If Social login settings reports malformed saved data, an instance operator
-can repair the affected fields in the global ``login_providers`` settings
-record after backing it up securely. Preserve credentials, unknown provider
-entries, and the managed OIDC app and provider IDs while repairing the record.
+Only configure a trusted identity provider. Private HTTPS endpoints are
+supported. Users can use native password login and existing providers alongside
+OIDC. To automatically connect an existing Eventyay account, the identity
+provider must send a verified email matching that account. Manual OIDC account
+connection through Allauth's standalone connections workflow is outside this
+feature.

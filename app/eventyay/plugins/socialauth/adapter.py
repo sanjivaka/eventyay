@@ -18,7 +18,7 @@ from eventyay.base.models import User
 from eventyay.base.operational_logging import OUTCOME_FAILURE, is_safe_identifier, log_event
 from eventyay.base.settings import GlobalSettingsObject
 
-from .oidc import EventyayOIDCProvider, OIDCRequestsSession, get_managed_oidc_provider, oidc_error
+from .oidc import ManagedOIDCProvider, OIDCRequestsSession, get_oidc_provider, oidc_error
 from .schemas.login_providers import read_login_providers
 
 
@@ -26,15 +26,7 @@ logger = logging.getLogger(__name__)
 
 
 def require_provider_enabled(request, provider):
-    if provider == 'openid_connect' or provider.startswith('oidc-'):
-        try:
-            get_managed_oidc_provider(request, provider)
-        except SocialApp.DoesNotExist:
-            cfg = None
-        else:
-            return
-    else:
-        cfg = read_login_providers(GlobalSettingsObject()).get(provider)
+    cfg = read_login_providers(GlobalSettingsObject()).get(provider)
     if not isinstance(cfg, dict) or not cfg.get('state') or not cfg.get('client_id') or not cfg.get('secret'):
         logger.warning('Social login attempt for unavailable provider: %s', provider)
         messages.error(request, _('This login method is not available.'))
@@ -88,7 +80,7 @@ class CustomSocialAccountAdapter(DefaultSocialAccountAdapter):
             # use a separate adapter without the managed discovery checks.
             if match and match.url_name in ('openid_connect_logout', 'openid_connect_backchannel_logout'):
                 raise SocialApp.DoesNotExist
-            return get_managed_oidc_provider(request, provider, client_id)
+            return get_oidc_provider(request, provider, client_id)
         instance = super().get_provider(request, provider, client_id)
         # A different OIDC app is not an Eventyay-configured authentication method.
         if instance.id == 'openid_connect':
@@ -116,8 +108,8 @@ class CustomSocialAccountAdapter(DefaultSocialAccountAdapter):
         return session
 
     def on_authentication_error(self, request, provider, error=None, exception=None, extra_context=None):
-        if isinstance(provider, EventyayOIDCProvider):
-            raise ImmediateHttpResponse(oidc_error(request, 'oidc_authentication_failed'))
+        if isinstance(provider, ManagedOIDCProvider):
+            raise ImmediateHttpResponse(oidc_error(request, exception))
         log_event(
             'core',
             'auth.login',
@@ -135,7 +127,8 @@ class CustomSocialAccountAdapter(DefaultSocialAccountAdapter):
 
     def pre_social_login(self, request, sociallogin):
         super().pre_social_login(request, sociallogin)
-        require_provider_enabled(request, sociallogin.account.provider)
+        if not isinstance(getattr(sociallogin, 'provider', None), ManagedOIDCProvider):
+            require_provider_enabled(request, sociallogin.account.provider)
 
         # Email lookup failed — MediaWiki consumer likely lacks email permission.
         # Fall back to matching by wikimedia_username set on the User profile.
