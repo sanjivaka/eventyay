@@ -548,6 +548,20 @@ def test_malformed_oidc_settings_leave_login_and_admin_available(client, preferr
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize('enabled', [True, False])
+def test_admin_context_ignores_malformed_provider(rf, enabled):
+    providers = {'google': 'disabled', 'github': {'state': enabled, 'is_preferred': True}}
+    GlobalSettingsObject().settings.set('login_providers', providers)
+    view = SocialLoginView()
+    view.setup(rf.get('/'))
+    context = view.get_context_data()
+    assert context['any_preferred'] is enabled
+    assert context['oidc_callback'] == view.request.build_absolute_uri(
+        reverse('openid_connect_callback', args=['openid_connect'])
+    )
+
+
+@pytest.mark.django_db
 def test_pending_oidc_signup_uses_current_account_provider(client, rf, settings):
     settings.EVENTYAY_REGISTRATION = True
     app = SocialApp.objects.create(provider='openid_connect', provider_id='openid_connect', client_id='client')

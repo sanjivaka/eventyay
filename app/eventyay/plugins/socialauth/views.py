@@ -124,10 +124,8 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
             if isinstance(values, dict) and not isinstance(values.get('openid_connect', {}), dict):
                 values = {**values, 'openid_connect': {}}
             validated = LoginProviders.model_validate(values)
-        except ValidationError as e:
-            logger.error(
-                'login_providers settings failed validation (not overwriting): %s', e
-            )
+        except ValidationError:
+            logger.error('login_providers settings failed validation (not overwriting).')
             return
         normalized = validated.model_dump()
         if raw != normalized:
@@ -137,12 +135,15 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
         context = super().get_context_data(**kwargs)
         login_providers = self.gs.settings.get('login_providers', as_type=dict)
         context['login_providers'] = login_providers
-        oidc = login_providers['openid_connect']
+        oidc = login_providers.get('openid_connect')
+        if not isinstance(oidc, dict):
+            oidc = {}
         context['oidc_callback'] = self.request.build_absolute_uri(
-            reverse('openid_connect_callback', args=[oidc['provider_id']])
+            reverse('openid_connect_callback', args=[oidc.get('provider_id') or 'openid_connect'])
         )
         context['any_preferred'] = any(
-            p.get('state', False) and p.get('is_preferred', False) for p in login_providers.values()
+            p.get('state', False) and p.get('is_preferred', False)
+            for p in login_providers.values() if isinstance(p, dict)
         )
         context['tickets_domain'] = urljoin(settings.SITE_URL, settings.BASE_PATH).rstrip('/')
         return context
