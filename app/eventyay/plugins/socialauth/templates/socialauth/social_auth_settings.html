@@ -2,6 +2,7 @@
 {% load i18n %}
 {% load bootstrap3 %}
 {% load rich_text %}
+{% load auth_login_tags %}
 
 {% block title %}{% trans "Social login settings" %}{% endblock %}
 {% block content %}
@@ -29,7 +30,7 @@
                         {% for provider, settings in login_providers.items %}
                             <tr class="{% if settings.state %}success{% else %}default{% endif %}">
                                 <td>
-                                    {% with provider|capfirst as provider_capitalized %}
+                                    {% with provider|provider_label:"" as provider_capitalized %}
                                         <strong>{% trans provider_capitalized %}</strong>
                                         <p>{% blocktrans %}Login with {{ provider_capitalized }}{% endblocktrans %}</p>
                                     {% endwith %}
@@ -100,7 +101,12 @@
                                             {% endif %}
                                         </label>
                                         <div class="col-sm-9">
-                                            <input type="password" class="form-control" name="{{ provider }}_secret" value="{{ settings.secret }}">
+                                            {% if provider == 'openid_connect' %}
+                                                <input type="password" class="form-control" name="openid_connect_secret" autocomplete="new-password">
+                                                <p class="help-block">{% trans "Leave blank to keep the saved secret for the same issuer and client ID." %}</p>
+                                            {% else %}
+                                                <input type="password" class="form-control" name="{{ provider }}_secret" value="{{ settings.secret }}">
+                                            {% endif %}
                                         </div>
                                     </div>
                                 </td>

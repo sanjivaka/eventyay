@@ -1,10 +1,11 @@
 """Ownership and request-lifetime checks for Eventyay's single managed OIDC app."""
+
 import json
+from contextlib import ExitStack
 from urllib.parse import urlparse
 from uuid import uuid4
 
 import requests
-from allauth.account.internal.decorators import login_not_required
 from allauth.socialaccount.adapter import get_adapter
 from allauth.socialaccount.models import SocialAccount, SocialApp
 from allauth.socialaccount.providers.oauth2.client import OAuth2Error
@@ -13,6 +14,7 @@ from allauth.socialaccount.providers.openid_connect.provider import OpenIDConnec
 from allauth.socialaccount.providers.openid_connect.views import OpenIDConnectOAuth2Adapter
 from allauth.socialaccount.views import signup
 from django.contrib import messages
+from django.contrib.auth.decorators import login_not_required
 from django.core.exceptions import ValidationError
 from django.core.validators import URLValidator
 from django.db import transaction
@@ -22,9 +24,15 @@ from django.utils.functional import cached_property
 from django.utils.translation import gettext_lazy as _
 from pydantic import ValidationError as SchemaValidationError
 
+from eventyay.base.operational_logging import OUTCOME_FAILURE, log_event
 from eventyay.base.settings import GlobalSettingsObject_SettingsStore
 
 from .schemas.login_providers import OIDCProviderConfig, is_oidc_provider_id
+
+
+OIDC_REVISION = 'eventyay_oidc_revision'
+PENDING_SIGNUP = 'socialaccount_sociallogin'
+MAX_SUBJECT_LENGTH = SocialAccount._meta.get_field('uid').max_length
 
 
 def validate_issuer(value: str) -> str:
@@ -32,8 +40,7 @@ def validate_issuer(value: str) -> str:
     try:
         URLValidator(schemes=['https'])(issuer)
         parsed = urlparse(issuer)
-        _ = parsed.port  # Reject invalid port numbers.
-        if parsed.username is not None or '?' in issuer or '#' in issuer:
+        if parsed.port == 0 or parsed.username is not None or '?' in issuer or '#' in issuer:
             raise ValueError
     except (ValueError, ValidationError):
         raise ValidationError(_('Enter a valid HTTPS issuer URL.')) from None
@@ -43,7 +50,8 @@ def validate_issuer(value: str) -> str:
 def matching_apps(provider_id: str) -> list[SocialApp]:
     # Allauth also matches the generic provider type; only the effective ID is relevant.
     return [
-        app for app in get_adapter().list_apps(None, provider=provider_id)
+        app
+        for app in get_adapter().list_apps(None, provider=provider_id)
         if (app.provider_id or app.provider) == provider_id
     ]
 
@@ -59,10 +67,15 @@ def owned_app(config: dict) -> SocialApp | None:
         raise ValidationError(_('The saved OpenID Connect provider ID is ambiguous.'))
     app = apps[0]
     if (
-        not app.pk or app.provider != 'openid_connect' or app.provider_id != provider_id
+        not app.pk
+        or app.provider != 'openid_connect'
+        or app.provider_id != provider_id
+        or (config.get('app_id') is not None and config['app_id'] != app.pk)
         or not isinstance(app.settings, dict)
-        or not config.get('issuer') or app.settings.get('server_url') != config['issuer']
-        or app.client_id != config.get('client_id') or app.secret != config.get('secret')
+        or not config.get('issuer')
+        or app.settings.get('server_url') != config['issuer']
+        or app.client_id != config.get('client_id')
+        or app.secret != config.get('secret')
     ):
         raise ValidationError(_('The existing OpenID Connect application does not match the saved settings.'))
     return app
@@ -93,12 +106,14 @@ def save_oidc_app(config: dict, submitted_issuer: str | None, client_id: str, se
         app = SocialApp(provider='openid_connect', name='OpenID Connect')
     if original != issuer:
         app.settings = {}
+    if not app.pk or original != issuer or app.client_id != client_id or app.secret != secret:
+        app.settings[OIDC_REVISION] = uuid4().hex
     app.provider_id = provider_id
     app.client_id = client_id
     app.secret = secret
     app.settings = {**app.settings, 'server_url': issuer}
     app.save()
-    config.update(issuer=issuer, provider_id=provider_id, client_id=client_id, secret=secret)
+    config.update(issuer=issuer, provider_id=provider_id, client_id=client_id, secret=secret, app_id=app.pk)
 
 
 def delete_oidc_app(config: dict) -> None:
@@ -117,8 +132,12 @@ def get_managed_oidc_provider(
         raw = json.loads(row.value)
         config = OIDCProviderConfig.model_validate(raw.get('openid_connect') if isinstance(raw, dict) else None)
         if (
-            not config.state or not config.issuer or not config.client_id or not config.secret
-            or config.provider_id != provider_id or (client_id is not None and config.client_id != client_id)
+            not config.state
+            or not config.issuer
+            or not config.client_id
+            or not config.secret
+            or config.provider_id != provider_id
+            or (client_id is not None and config.client_id != client_id)
         ):
             raise SocialApp.DoesNotExist
         if validate_issuer(config.issuer) != config.issuer:
@@ -145,6 +164,13 @@ class OIDCRequestsSession(requests.Session):
             raise requests.exceptions.InvalidURL('OIDC endpoints must use HTTPS.')
         return super().send(request, **kwargs)
 
+    def rebuild_auth(self, prepared_request, response):
+        # Requests strips Authorization across origins, but a 307/308 can
+        # retain POST credentials in the request body.
+        if prepared_request.body and self.should_strip_auth(response.request.url, prepared_request.url):
+            raise requests.exceptions.InvalidURL('An OIDC redirect cannot forward credentials to another origin.')
+        super().rebuild_auth(prepared_request, response)
+
 
 class EventyayOIDCAdapter(OpenIDConnectOAuth2Adapter):
     @cached_property
@@ -154,51 +180,123 @@ class EventyayOIDCAdapter(OpenIDConnectOAuth2Adapter):
     def get_provider(self):
         return self.provider
 
-    @property
+    @cached_property
     def openid_config(self):
-        config = super().openid_config
-        if config.get('issuer') != self.provider.app.settings['server_url']:
+        with get_adapter().get_requests_session() as session:
+            response = session.get(self.provider.server_url)
+            response.raise_for_status()
+            config = response.json()
+        overrides = self.provider.app.settings.get('openid_configuration_overrides', {})
+        if not isinstance(config, dict) or not isinstance(overrides, dict):
+            raise OAuth2Error('OIDC discovery must return an object.')
+        issuer = self.provider.app.settings['server_url']
+        if config.get('issuer') != issuer or overrides.get('issuer', issuer) != issuer:
             raise OAuth2Error('OIDC discovery issuer does not match the configured issuer.')
+        config.update(overrides)
+        methods = config.get('token_endpoint_auth_methods_supported', [])
+        if not isinstance(methods, list) or any(not isinstance(method, str) for method in methods):
+            raise OAuth2Error('OIDC discovery token authentication methods are invalid.')
         for key in ('authorization_endpoint', 'token_endpoint', 'userinfo_endpoint', 'jwks_uri'):
             if key not in config:
                 continue
             url = config[key]
             if not isinstance(url, str):
                 raise OAuth2Error('OIDC endpoints must use HTTPS.')
-            parsed = urlparse(url)
-            if parsed.scheme != 'https' or not parsed.hostname or parsed.username is not None:
-                raise OAuth2Error('OIDC endpoints must use HTTPS.')
+            try:
+                parsed = urlparse(url)
+                if (
+                    parsed.scheme != 'https'
+                    or not parsed.hostname
+                    or parsed.port == 0
+                    or parsed.username is not None
+                    or '#' in url
+                    or any(character.isspace() for character in url)
+                ):
+                    raise ValueError
+            except ValueError as exc:
+                raise OAuth2Error('OIDC endpoints must use valid HTTPS URLs.') from exc
         return config
+
+    def parse_token(self, data):
+        if not isinstance(data, dict) or not isinstance(data.get('access_token'), str):
+            raise OAuth2Error('OIDC token response is invalid.')
+        if 'id_token' in data and not isinstance(data['id_token'], str):
+            raise OAuth2Error('OIDC ID token is invalid.')
+        return super().parse_token(data)
+
+
+class EventyayOIDCCallbackAdapter(EventyayOIDCAdapter):
+    def __init__(self, request, provider_id, transactions: ExitStack):
+        super().__init__(request, provider_id)
+        self.transactions = transactions
 
     def complete_login(self, request, app, token, **kwargs):
         login = super().complete_login(request, app, token, **kwargs)
-        data = login.account.extra_data
-        if 'id_token' in data and 'userinfo' in data:
-            if data['id_token'].get('sub') != data['userinfo'].get('sub'):
-                raise OAuth2Error('OIDC userinfo subject does not match the ID token.')
-        # External requests are finished. Hold the same lock as the admin save
-        # through Allauth's lookup, account writes and login completion.
+        # Allauth's lookup may write before the pre-social-login hook.
+        self.transactions.enter_context(transaction.atomic())
         lock_configuration()
-        current = get_managed_oidc_provider(request, self.provider_id).app
+        current = get_managed_oidc_provider(request, self.provider_id)
         if (
-            current.pk != app.pk or current.client_id != app.client_id or current.secret != app.secret
-            or current.settings != app.settings
+            current.revision != self.provider.revision
+            or current.app.settings != app.settings
+            or current.app.client_id != app.client_id
+            or current.app.secret != app.secret
         ):
             raise SocialApp.DoesNotExist
         return login
 
 
+class EventyayOIDCCallbackView(OAuth2CallbackView):
+    def _get_state(self, request, provider):
+        state, response = super()._get_state(request, provider)
+        if response is None and state.get(OIDC_REVISION) != provider.revision:
+            return None, oidc_error(request, 'oidc_state_expired')
+        return state, response
+
+
 class EventyayOIDCProvider(OpenIDConnectProvider):
     package = 'allauth.socialaccount.providers.openid_connect'
     oauth2_adapter_class = EventyayOIDCAdapter
+    supports_token_authentication = False
+
+    @property
+    def revision(self):
+        return f'{self.app.pk}:{self.app.settings.get(OIDC_REVISION, "")}'
+
+    def stash_redirect_state(self, request, *args, **kwargs):
+        kwargs[OIDC_REVISION] = self.revision
+        return super().stash_redirect_state(request, *args, **kwargs)
+
+    def serialize(self):
+        return {**super().serialize(), 'id': self.sub_id}
+
+    def get_oauth2_adapter(self, request):
+        adapter = super().get_oauth2_adapter(request)
+        adapter.provider = self
+        return adapter
+
+    def sociallogin_from_response(self, request, response):
+        subjects = []
+        for claims in response.values():
+            subject = claims.get('sub') if isinstance(claims, dict) else None
+            if not isinstance(subject, str) or not subject or len(subject) > MAX_SUBJECT_LENGTH or '\x00' in subject:
+                raise OAuth2Error('OIDC subject is invalid.')
+            subjects.append(subject)
+        if len(set(subjects)) != 1:
+            raise OAuth2Error('OIDC userinfo subject does not match the ID token.')
+        return super().sociallogin_from_response(request, response)
+
+    def extract_uid(self, data):
+        return (data.get('userinfo') or data['id_token'])['sub']
 
     @property
     def server_url(self):
         # Preserve the issuer identifier; remove a slash only when constructing discovery.
-        return self.app.settings['server_url'].rstrip('/') + '/.well-known/openid-configuration'
+        return self.app.settings['server_url'].removesuffix('/') + '/.well-known/openid-configuration'
 
 
-def oidc_error(request: HttpRequest) -> HttpResponse:
+def oidc_error(request: HttpRequest, error_code: str) -> HttpResponse:
+    log_event('core', 'auth.login', OUTCOME_FAILURE, error_code=error_code)
     messages.error(request, _('OpenID Connect login could not be completed. Please try again.'))
     return redirect('auth.login')
 
@@ -210,32 +308,42 @@ def oidc_login(request: HttpRequest, provider_id: str) -> HttpResponse:
     except SocialApp.DoesNotExist as exc:
         raise Http404 from exc
     except (OAuth2Error, requests.RequestException, KeyError, ValueError):
-        return oidc_error(request)
+        return oidc_error(request, 'oidc_authorization_failed')
 
 
 @login_not_required
-@transaction.atomic
 def oidc_callback(request: HttpRequest, provider_id: str) -> HttpResponse:
     try:
-        return OAuth2CallbackView.adapter_view(EventyayOIDCAdapter(request, provider_id))(request)
+        with ExitStack() as transactions:
+            adapter = EventyayOIDCCallbackAdapter(request, provider_id, transactions)
+            return EventyayOIDCCallbackView.adapter_view(adapter)(request)
     except SocialApp.DoesNotExist as exc:
         raise Http404 from exc
     except (OAuth2Error, requests.RequestException, KeyError, ValueError):
-        # Avoid committing partial writes if an exception occurs in login completion.
-        transaction.set_rollback(True)
-        return oidc_error(request)
+        return oidc_error(request, 'oidc_callback_failed')
 
 
 @login_not_required
 def social_signup(request: HttpRequest) -> HttpResponse:
-    pending = request.session.get('socialaccount_sociallogin', {})
+    pending = request.session.get(PENDING_SIGNUP, {})
     provider = pending.get('provider', {}) if isinstance(pending, dict) else {}
-    if isinstance(provider, dict) and provider.get('id') == 'openid_connect':
+    if isinstance(provider, dict) and is_oidc_provider_id(provider.get('id')):
         with transaction.atomic():
             try:
                 lock_configuration()
+                current = get_managed_oidc_provider(request, provider['id'], provider.get('app.client_id'))
+                state = pending.get('state')
+                account = pending.get('account')
+                if (
+                    not isinstance(state, dict)
+                    or state.get(OIDC_REVISION) != current.revision
+                    or not isinstance(account, dict)
+                    or account.get('provider') != current.sub_id
+                    or SocialAccount.objects.filter(provider=current.sub_id, uid=account.get('uid')).exists()
+                ):
+                    raise SocialApp.DoesNotExist
             except SocialApp.DoesNotExist:
-                request.session.pop('socialaccount_sociallogin', None)
-                return oidc_error(request)
+                request.session.pop(PENDING_SIGNUP, None)
+                return oidc_error(request, 'oidc_signup_expired')
             return signup(request)
     return signup(request)

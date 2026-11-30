@@ -399,4 +399,3 @@ def test_social_and_account_adapter_rejects_spam_user(provider):
     assert exc_info.value.response['Location'] == reverse('auth.login')
     messages = [str(m.message) for m in getattr(request, '_messages')]
     assert str(SPAM_ACCOUNT_ERROR) in messages
-

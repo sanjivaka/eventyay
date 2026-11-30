@@ -74,9 +74,12 @@ IV. Generic OpenID Connect (OIDC)
 Eventyay supports OIDC-compatible identity providers (such as Keycloak) through
 Django Allauth's generic OpenID Connect provider.
 
-1. Register an OIDC client with the identity provider, allowing this callback:
-   ``https://your-eventyay-domain/accounts/oidc/openid_connect/login/callback/``
-2. In Eventyay's admin **Social login settings**, enable **Openid_connect**.
+1. Register an OIDC client with the identity provider. The default callback for
+   a new configuration is
+   ``https://your-eventyay-domain/accounts/oidc/openid_connect/login/callback/``.
+   For a previously configured installation, use the callback URL shown in
+   Social login settings. It includes the saved provider ID.
+2. In Eventyay's admin **Social login settings**, enable **OpenID Connect**.
 3. Enter the issuer URL (for example, ``https://id.example.org/realms/example``),
    client ID and secret, and save. Optionally customize the login button label
    or make OIDC the preferred login method.
@@ -89,6 +92,7 @@ the callback URL shown in Social login settings with the new provider.
 Replacement removes the old OIDC links. Eventyay accounts remain, and returning
 users reconnect when the new provider verifies a matching account email.
 Changing credentials or the button label for the same issuer preserves links.
+Credential changes and disabling OIDC expire pending OIDC logins and signups.
 
 OIDC configuration is an instance-administrator trust decision. Only configure an
 identity provider you trust to authenticate Eventyay users. Discovery and token
@@ -99,6 +103,7 @@ network or proxy policy. The issuer identifier is stored exactly as entered
 
 Existing native password login remains available, but Allauth may invalidate a
 local password when connecting a verified external email to an account without a
-verified local email address. This prevents pre-hijacked accounts. Issuer changes
-do not revoke already established sessions or restore removed account links on
-rollback.
+verified local email address. This prevents pre-hijacked accounts. Existing
+sessions survive issuer changes. A failed configuration save leaves account links
+in place. Reverting a successfully saved issuer change requires users to
+reconnect.

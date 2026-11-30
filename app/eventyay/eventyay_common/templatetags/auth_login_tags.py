@@ -10,6 +10,7 @@ from eventyay.eventyay_common.services.auth_providers import (
 )
 from eventyay.plugins.socialauth.schemas.login_providers import read_login_providers
 
+
 register = template.Library()
 
 
@@ -23,7 +24,7 @@ def provider_label(provider, oidc_label):
 @register.simple_tag(takes_context=True)
 def get_login_context(context):
     """
-    Return context for authentication login (main page or checkout modal) using the 
+    Return context for authentication login (main page or checkout modal) using the
     same OAuth provider config and ordering as eventyay_common.views.auth.login.
     """
     request = context.get('request')
@@ -32,11 +33,7 @@ def get_login_context(context):
     raw_providers = read_login_providers(gs)
     oidc = raw_providers.get('openid_connect')
     ordered = order_login_providers(raw_providers)
-    enabled_providers = [
-        (key, cfg)
-        for key, cfg in ordered.items()
-        if isinstance(cfg, dict) and cfg.get('state')
-    ]
+    enabled_providers = [(key, cfg) for key, cfg in ordered.items() if isinstance(cfg, dict) and cfg.get('state')]
     preferred_provider = get_preferred_provider(raw_providers)
     if preferred_provider and not any(k == preferred_provider for k, _ in enabled_providers):
         preferred_provider = None

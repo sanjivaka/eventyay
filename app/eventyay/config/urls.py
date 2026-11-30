@@ -19,10 +19,11 @@ import eventyay.presale.urls
 from eventyay.api.views.stripe import stripe_webhook_view
 from eventyay.base.views import cachedfiles, csp, health, js_catalog, js_helpers, metrics, redirect
 from eventyay.control.views import pages
-from eventyay.presale.views.organizer import OrganizerIndex
 from eventyay.eventyay_common.views import auth, organizer_request
 from eventyay.eventyay_common.views.custom import ConfirmEmailView, SignupView
 from eventyay.plugins.socialauth.oidc import oidc_callback, oidc_login, social_signup
+from eventyay.presale.views.organizer import OrganizerIndex
+
 
 logger = logging.getLogger(__name__)
 

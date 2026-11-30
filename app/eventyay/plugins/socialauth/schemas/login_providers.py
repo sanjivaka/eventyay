@@ -2,6 +2,7 @@ import re
 
 from pydantic import BaseModel, ConfigDict, Field
 
+
 OIDC_PROVIDER_ID_PATTERN = r'^(openid_connect|oidc-[0-9a-f]{32})$'
 
 
@@ -29,6 +30,8 @@ class OIDCProviderConfig(ProviderConfig):
     display_name: str = ''
     issuer: str = ''
     provider_id: str = Field(default='openid_connect', pattern=OIDC_PROVIDER_ID_PATTERN)
+    app_id: int | None = None
+    configuration_revision: str = ''
 
 
 class LoginProviders(BaseModel):
