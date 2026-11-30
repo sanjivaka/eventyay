@@ -470,13 +470,25 @@ class UserEditView(AdministratorPermissionRequiredMixin, RecentAuthenticationReq
         social_accounts = SocialAccount.objects.filter(user=self.object).order_by('provider')
         connected_accounts = []
         for sa in social_accounts:
-            extra = sa.extra_data or {}
+            extra = sa.extra_data if isinstance(sa.extra_data, dict) else {}
+            is_oidc = is_oidc_provider_id(sa.provider)
+            username, email = extra.get('username', ''), extra.get('email', '')
+            if is_oidc:
+                claims = [extra.get('userinfo'), extra.get('id_token'), extra]
+                username, email = (
+                    next(
+                        (claim[key] for claim in claims if isinstance(claim, dict) and isinstance(claim.get(key), str)
+                         and claim[key]),
+                        '',
+                    )
+                    for key in ('preferred_username', 'email')
+                )
             connected_accounts.append({
                 'provider': sa.provider,
-                'provider_label': provider_labels.get(sa.provider, sa.provider),
+                'provider_label': provider_labels.get(sa.provider, 'OpenID Connect' if is_oidc else sa.provider),
                 'uid': sa.uid,
-                'username': extra.get('username', ''),
-                'email': extra.get('email', ''),
+                'username': username,
+                'email': email,
                 'date_joined': sa.date_joined,
                 'is_active_provider': sa.provider in active_providers,
             })

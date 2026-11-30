@@ -31,7 +31,6 @@ class OIDCProviderConfig(ProviderConfig):
     issuer: str = ''
     provider_id: str = Field(default='openid_connect', pattern=OIDC_PROVIDER_ID_PATTERN)
     app_id: int | None = None
-    configuration_revision: str = ''
 
 
 class LoginProviders(BaseModel):

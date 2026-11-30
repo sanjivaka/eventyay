@@ -2,12 +2,15 @@
 
 import json
 from contextlib import ExitStack
+from hashlib import blake2b
 from urllib.parse import urlparse
 from uuid import uuid4
 
 import requests
+from allauth.account.internal.flows.reauthentication import STATE_SESSION_KEY
 from allauth.socialaccount.adapter import get_adapter
-from allauth.socialaccount.models import SocialAccount, SocialApp
+from allauth.socialaccount.internal import statekit
+from allauth.socialaccount.models import SocialAccount, SocialApp, SocialToken
 from allauth.socialaccount.providers.oauth2.client import OAuth2Error
 from allauth.socialaccount.providers.oauth2.views import OAuth2CallbackView, OAuth2LoginView
 from allauth.socialaccount.providers.openid_connect.provider import OpenIDConnectProvider
@@ -17,12 +20,11 @@ from django.contrib import messages
 from django.contrib.auth.decorators import login_not_required
 from django.core.exceptions import ValidationError
 from django.core.validators import URLValidator
-from django.db import transaction
+from django.db import connection, transaction
 from django.http import Http404, HttpRequest, HttpResponse
 from django.shortcuts import redirect
 from django.utils.functional import cached_property
 from django.utils.translation import gettext_lazy as _
-from pydantic import ValidationError as SchemaValidationError
 
 from eventyay.base.operational_logging import OUTCOME_FAILURE, log_event
 from eventyay.base.settings import GlobalSettingsObject_SettingsStore
@@ -87,20 +89,19 @@ def save_oidc_app(config: dict, submitted_issuer: str | None, client_id: str, se
         or len(secret) > SocialApp._meta.get_field('secret').max_length
     ):
         raise ValidationError(_('The OpenID Connect client ID or secret is too long.'))
-    original = config.get('issuer', '')
+    original = config['issuer']
     issuer = validate_issuer(original if submitted_issuer is None else submitted_issuer)
-    provider_id = config.get('provider_id', 'openid_connect')
+    provider_id = config['provider_id']
     app = owned_app(config)
-    links = SocialAccount.objects.filter(provider=provider_id)
-    if not original and links.exists():
+    if not original and SocialAccount.objects.filter(provider=provider_id).exists():
         raise ValidationError(_('The issuer for the existing OIDC links is unknown.'))
-    if original and original != issuer:
-        if app is None and links.exists():
-            raise ValidationError(_('Cannot establish ownership of the previous OIDC links.'))
+    changed_identity = original and (original != issuer or config['client_id'] != client_id)
+    if changed_identity:
         new_id = f'oidc-{uuid4().hex}'
         if matching_apps(new_id) or SocialAccount.objects.filter(provider=new_id).exists():
             raise ValidationError(_('The new OpenID Connect provider ID is already in use.'))
-        links.delete()
+        if app:
+            SocialToken.objects.filter(app=app, account__provider=provider_id).delete()
         provider_id = new_id
     if app is None:
         app = SocialApp(provider='openid_connect', name='OpenID Connect')
@@ -119,17 +120,27 @@ def save_oidc_app(config: dict, submitted_issuer: str | None, client_id: str, se
 def delete_oidc_app(config: dict) -> None:
     app = owned_app(config)
     if app is not None:
+        SocialToken.objects.filter(app=app, account__provider=app.provider_id).delete()
         app.delete()
 
 
 def get_managed_oidc_provider(
-    request: HttpRequest, provider_id: str, client_id: str | None = None
+    request: HttpRequest, provider_id: str, client_id: str | None = None, *, share_lock: bool = False
 ) -> 'EventyayOIDCProvider':
     if not is_oidc_provider_id(provider_id):
         raise SocialApp.DoesNotExist
     try:
-        row = GlobalSettingsObject_SettingsStore.objects.get(key='login_providers')
-        raw = json.loads(row.value)
+        store = GlobalSettingsObject_SettingsStore
+        if share_lock:
+            # PostgreSQL allows other logins to share this lock, while admin
+            # saves and their SocialApp changes wait for both to finish.
+            table = connection.ops.quote_name(store._meta.db_table)
+            with connection.cursor() as cursor:
+                cursor.execute(f'SELECT value FROM {table} WHERE key = %s FOR SHARE', ['login_providers'])
+                row = cursor.fetchone()
+        else:
+            row = store.objects.values_list('value').filter(key='login_providers').first()
+        raw = json.loads(row[0]) if row else None
         config = OIDCProviderConfig.model_validate(raw.get('openid_connect') if isinstance(raw, dict) else None)
         if (
             not config.state
@@ -143,18 +154,22 @@ def get_managed_oidc_provider(
         if validate_issuer(config.issuer) != config.issuer:
             raise SocialApp.DoesNotExist
         app = owned_app(config.model_dump())
-    except (ValueError, SchemaValidationError, ValidationError, GlobalSettingsObject_SettingsStore.DoesNotExist) as exc:
+    except (ValueError, ValidationError) as exc:
         raise SocialApp.DoesNotExist from exc
     if app is None:
         raise SocialApp.DoesNotExist
     return EventyayOIDCProvider(request, app=app)
 
 
-def lock_configuration() -> None:
-    try:
-        GlobalSettingsObject_SettingsStore.objects.select_for_update().get(key='login_providers')
-    except GlobalSettingsObject_SettingsStore.DoesNotExist as exc:
-        raise SocialApp.DoesNotExist from exc
+def lock_identity(provider_id: str, uid: str, email: str = '') -> None:
+    # Before lookup and signup, there may be no SocialAccount row to lock.
+    with connection.cursor() as cursor:
+        lock_keys = [f'eventyay.socialauth:{provider_id}:{uid}']
+        if email:
+            lock_keys.append(f'eventyay.socialauth.email:{email.strip().casefold()}')
+        for key in lock_keys:
+            lock_id = int.from_bytes(blake2b(key.encode(), digest_size=8).digest(), signed=True)
+            cursor.execute('SELECT pg_advisory_xact_lock(%s)', [lock_id])
 
 
 class OIDCRequestsSession(requests.Session):
@@ -234,15 +249,14 @@ class EventyayOIDCCallbackAdapter(EventyayOIDCAdapter):
         login = super().complete_login(request, app, token, **kwargs)
         # Allauth's lookup may write before the pre-social-login hook.
         self.transactions.enter_context(transaction.atomic())
-        lock_configuration()
-        current = get_managed_oidc_provider(request, self.provider_id)
-        if (
-            current.revision != self.provider.revision
-            or current.app.settings != app.settings
-            or current.app.client_id != app.client_id
-            or current.app.secret != app.secret
-        ):
+        current = get_managed_oidc_provider(request, self.provider_id, share_lock=True)
+        if current.revision != self.provider.revision or (
+            current.app.settings,
+            current.app.client_id,
+            current.app.secret,
+        ) != (app.settings, app.client_id, app.secret):
             raise SocialApp.DoesNotExist
+        lock_identity(self.provider_id, login.account.uid, login.user.email)
         return login
 
 
@@ -297,7 +311,10 @@ class EventyayOIDCProvider(OpenIDConnectProvider):
 
 def oidc_error(request: HttpRequest, error_code: str) -> HttpResponse:
     log_event('core', 'auth.login', OUTCOME_FAILURE, error_code=error_code)
-    messages.error(request, _('OpenID Connect login could not be completed. Please try again.'))
+    if error_code in ('oidc_state_expired', 'oidc_signup_expired'):
+        messages.error(request, _('This OpenID Connect sign-in has expired. Please start again.'))
+    else:
+        messages.error(request, _('OpenID Connect login could not be completed. Please try again.'))
     return redirect('auth.login')
 
 
@@ -316,8 +333,32 @@ def oidc_callback(request: HttpRequest, provider_id: str) -> HttpResponse:
     try:
         with ExitStack() as transactions:
             adapter = EventyayOIDCCallbackAdapter(request, provider_id, transactions)
-            return EventyayOIDCCallbackView.adapter_view(adapter)(request)
+            adapter.get_provider()
+            try:
+                response = EventyayOIDCCallbackView.adapter_view(adapter)(request)
+                pending = request.session.get(STATE_SESSION_KEY, {})
+                if (
+                    pending.get('callback') == 'allauth.socialaccount.internal.flows.connect.resume_connect'
+                    and pending['state']['provider']['id'] == provider_id
+                ):
+                    # Keep the reauthentication redirect. The user starts a
+                    # fresh OIDC flow so linking still runs under the lock.
+                    request.session.pop(STATE_SESSION_KEY)
+                    messages.info(request, _('After confirming your identity, start OpenID Connect again.'))
+                return response
+            except SocialApp.DoesNotExist:
+                return oidc_error(request, 'oidc_state_expired')
     except SocialApp.DoesNotExist as exc:
+        state_id = request.GET.get('state', '')
+        if (
+            is_oidc_provider_id(provider_id)
+            and state_id
+            and (
+                statekit.unstash_state(request, state_id=state_id, provider_id=provider_id)
+                or SocialAccount.objects.filter(provider=provider_id).exists()
+            )
+        ):
+            return oidc_error(request, 'oidc_state_expired')
         raise Http404 from exc
     except (OAuth2Error, requests.RequestException, KeyError, ValueError):
         return oidc_error(request, 'oidc_callback_failed')
@@ -330,8 +371,9 @@ def social_signup(request: HttpRequest) -> HttpResponse:
     if isinstance(provider, dict) and is_oidc_provider_id(provider.get('id')):
         with transaction.atomic():
             try:
-                lock_configuration()
-                current = get_managed_oidc_provider(request, provider['id'], provider.get('app.client_id'))
+                current = get_managed_oidc_provider(
+                    request, provider['id'], provider.get('app.client_id'), share_lock=True
+                )
                 state = pending.get('state')
                 account = pending.get('account')
                 if (
@@ -339,8 +381,11 @@ def social_signup(request: HttpRequest) -> HttpResponse:
                     or state.get(OIDC_REVISION) != current.revision
                     or not isinstance(account, dict)
                     or account.get('provider') != current.sub_id
-                    or SocialAccount.objects.filter(provider=current.sub_id, uid=account.get('uid')).exists()
+                    or not isinstance(account.get('uid'), str)
                 ):
+                    raise SocialApp.DoesNotExist
+                lock_identity(current.sub_id, account['uid'], request.POST.get('email', ''))
+                if SocialAccount.objects.filter(provider=current.sub_id, uid=account['uid']).exists():
                     raise SocialApp.DoesNotExist
             except SocialApp.DoesNotExist:
                 request.session.pop(PENDING_SIGNUP, None)

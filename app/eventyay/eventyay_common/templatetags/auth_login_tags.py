@@ -1,3 +1,4 @@
+from allauth.socialaccount.models import SocialApp
 from django import template
 from django.conf import settings
 from django.utils.text import capfirst
@@ -8,7 +9,8 @@ from eventyay.eventyay_common.services.auth_providers import (
     get_preferred_provider,
     order_login_providers,
 )
-from eventyay.plugins.socialauth.schemas.login_providers import read_login_providers
+from eventyay.plugins.socialauth.oidc import get_managed_oidc_provider
+from eventyay.plugins.socialauth.schemas.login_providers import LoginProviders, read_login_providers
 
 
 register = template.Library()
@@ -30,13 +32,18 @@ def get_login_context(context):
     request = context.get('request')
 
     gs = global_settings_object(request) if request else GlobalSettingsObject()
-    raw_providers = read_login_providers(gs)
+    raw_providers = {
+        key: value for key, value in read_login_providers(gs).items() if key in LoginProviders.model_fields
+    }
     oidc = raw_providers.get('openid_connect')
+    if isinstance(oidc, dict) and oidc.get('state') and oidc.get('client_id') and oidc.get('secret'):
+        try:
+            get_managed_oidc_provider(request, oidc.get('provider_id', 'openid_connect'))
+        except SocialApp.DoesNotExist:
+            raw_providers.pop('openid_connect')
     ordered = order_login_providers(raw_providers)
     enabled_providers = [(key, cfg) for key, cfg in ordered.items() if isinstance(cfg, dict) and cfg.get('state')]
-    preferred_provider = get_preferred_provider(raw_providers)
-    if preferred_provider and not any(k == preferred_provider for k, _ in enabled_providers):
-        preferred_provider = None
+    preferred_provider = get_preferred_provider(dict(enabled_providers))
     has_secondary_oauth_providers = bool(
         preferred_provider and any(k != preferred_provider for k, _ in enabled_providers)
     )

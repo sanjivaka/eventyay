@@ -14,6 +14,9 @@
             {% include "pretixcontrol/event/component_link.html" %}
         </div>
     </nav>
+    {% if invalid_login_providers %}
+        <p class="alert alert-danger">{% trans "The saved social login settings are invalid. Ask the instance operator to repair them before saving." %}</p>
+    {% else %}
     <form action="" method="post" class="form-horizontal form-plugins">
         {% csrf_token %}
         <input type="hidden" name="configuration_revision" value="{{ configuration_revision }}">
@@ -69,7 +72,7 @@
                                             <label for="oidc-issuer" class="col-sm-3 control-label">{% trans "Issuer URL" %}</label>
                                             <div class="col-sm-9">
                                                 <input id="oidc-issuer" type="url" class="form-control" name="openid_connect_issuer" value="{{ settings.issuer }}">
-                                                <p class="help-block">{% trans "Changing the issuer removes its login links. Users reconnect by verified email on their next login." %}</p>
+                                                <p class="help-block">{% trans "Changing the issuer or client ID retires the previous login links. Users can reconnect if the provider verifies their matching Eventyay email." %}</p>
                                                 <p>{% trans "Callback URL for the saved issuer" %}: <code>{{ oidc_callback }}</code></p>
                                             </div>
                                         </div>
@@ -136,4 +139,5 @@
             </button>
         </div>
     </form>
+    {% endif %}
 {% endblock %}

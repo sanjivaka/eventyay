@@ -87,12 +87,21 @@ Django Allauth's generic OpenID Connect provider.
 Disabling the provider removes its Allauth configuration and blocks new OIDC
 logins. Native password login and other configured providers remain available.
 
-To replace the issuer, enter the new issuer and credentials, save, then register
-the callback URL shown in Social login settings with the new provider.
-Replacement removes the old OIDC links. Eventyay accounts remain, and returning
-users reconnect when the new provider verifies a matching account email.
-Changing credentials or the button label for the same issuer preserves links.
-Credential changes and disabling OIDC expire pending OIDC logins and signups.
+Changing the issuer or client ID assigns a new callback URL. Register the URL
+shown in Social login settings with the identity provider. Eventyay retains the
+previous links as inactive account records and removes locally stored tokens
+for those links from the managed application. The inactive records retain
+profile claims as part of the user's account data. Re-entering the old issuer
+or client ID assigns a fresh callback URL and leaves the old links inactive.
+Changing only the secret or label preserves the active links. Credential
+changes and disabling OIDC expire pending OIDC logins and signups.
+
+An identity provider must send a matching email and a verified-email claim
+for Eventyay to reconnect an existing account automatically. Users at identity
+providers without that claim can still use their existing Eventyay sign-in
+method. A signup form cannot register an email already in use. If Allauth asks
+you to confirm your identity when connecting an OIDC account, restart the
+connection after confirming.
 
 OIDC configuration is an instance-administrator trust decision. Only configure an
 identity provider you trust to authenticate Eventyay users. Discovery and token
@@ -104,6 +113,9 @@ network or proxy policy. The issuer identifier is stored exactly as entered
 Existing native password login remains available, but Allauth may invalidate a
 local password when connecting a verified external email to an account without a
 verified local email address. This prevents pre-hijacked accounts. Existing
-sessions survive issuer changes. A failed configuration save leaves account links
-in place. Reverting a successfully saved issuer change requires users to
-reconnect.
+sessions survive issuer changes.
+
+If Social login settings reports malformed saved data, an instance operator
+can repair the affected fields in the global ``login_providers`` settings
+record after backing it up securely. Preserve credentials, unknown provider
+entries, and the managed OIDC app and provider IDs while repairing the record.

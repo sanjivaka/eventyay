@@ -1,5 +1,7 @@
+import json
 import time as import_time
 from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event
 from urllib.parse import parse_qs, urlparse
 
 import jwt
@@ -7,15 +9,15 @@ import pytest
 import responses
 from allauth.account.models import EmailAddress
 from allauth.socialaccount.adapter import get_adapter
-from allauth.socialaccount.models import SocialAccount, SocialApp, SocialLogin
+from allauth.socialaccount.models import SocialAccount, SocialApp, SocialToken
+from allauth.socialaccount.signals import pre_social_login
 from bs4 import BeautifulSoup
 from django.apps import apps
 from django.contrib.messages.storage.fallback import FallbackStorage
 from django.core.exceptions import ValidationError
-from django.db import OperationalError, close_old_connections, connection, connections, transaction
+from django.db import OperationalError, close_old_connections, connections, transaction
 from django.template.loader import render_to_string
-from django.test import RequestFactory
-from django.test.utils import CaptureQueriesContext
+from django.test import Client, RequestFactory
 from django.urls import reverse
 from django.utils.timezone import now
 from django_scopes import scopes_disabled
@@ -25,7 +27,7 @@ from eventyay.base.models import User
 from eventyay.base.models import cache as model_cache
 from eventyay.base.settings import GlobalSettingsObject, GlobalSettingsObject_SettingsStore
 from eventyay.eventyay_common.views.account.basic import get_social_account_provider_label
-from eventyay.plugins.socialauth.views import SocialLoginView, configuration_revision
+from eventyay.plugins.socialauth.views import SocialLoginView, configuration_revision, normalize_login_providers
 
 
 # Request Django's app-scoped flush so PostgreSQL can also clear related tables
@@ -82,7 +84,7 @@ def saved_providers():
 def save_settings(rf, data, revision=None):
     view = SocialLoginView()
     if revision is None:
-        revision = configuration_revision(saved_providers())
+        revision = configuration_revision(normalize_login_providers(saved_providers()))
     view.save_login_providers(rf.post('/', {**data, 'configuration_revision': revision}))
 
 
@@ -146,15 +148,17 @@ def test_invalid_oidc_issuer_rolls_back_credentials(rf, issuer):
     view.post(request)
     assert any('issuer URL' in str(msg) for msg in request._messages)
     assert not SocialApp.objects.filter(provider__in=['github', 'openid_connect']).exists()
-    assert not SocialLoginView().gs.settings.get('login_providers', as_type=dict)['github']['client_id']
+    assert not saved_providers()['github']['client_id']
 
 
 @pytest.mark.django_db
-def test_oidc_credential_rotation_and_stale_forms(rf):
+@pytest.mark.parametrize('change', ['issuer', 'client'])
+def test_oidc_credential_rotation_and_stale_forms(rf, change):
     first, second = 'https://first.example', 'https://second.example'
     app = configure_oidc(rf, first)
     alice = User.objects.create_user('alice@example.org', 'test')
     link = SocialAccount.objects.create(user=alice, provider=app.provider_id, uid='alice')
+    token = SocialToken.objects.create(account=link, app=app, token='old-token')
     old_revision = configuration_revision(saved_providers())
     save_settings(rf, credentials(first, secret='rotated'))
     app.refresh_from_db()
@@ -165,13 +169,39 @@ def test_oidc_credential_rotation_and_stale_forms(rf):
     with pytest.raises(ValidationError, match='Reload'):
         save_settings(rf, {'openid_connect_login': 'disabled'}, old_revision)
     before_switch = configuration_revision(saved_providers())
-    save_settings(rf, credentials(second))
+    replacement = (
+        credentials(second) if change == 'issuer' else {**credentials(first), 'openid_connect_client_id': 'replacement'}
+    )
+    save_settings(rf, replacement)
     app.refresh_from_db()
     assert app.provider_id != 'openid_connect'
-    assert not SocialAccount.objects.filter(pk=link.pk).exists()
+    assert SocialAccount.objects.filter(pk=link.pk).exists()
+    assert not SocialToken.objects.filter(pk=token.pk).exists()
     with pytest.raises(ValidationError, match='Reload'):
         save_settings(rf, credentials(first), before_switch)
-    assert SocialApp.objects.get(pk=app.pk).settings['server_url'] == second
+    assert app.settings['server_url'] == replacement['openid_connect_issuer']
+    assert app.client_id == replacement['openid_connect_client_id']
+    save_settings(rf, credentials(first))
+    app.refresh_from_db()
+    assert app.provider_id != link.provider
+    assert SocialAccount.objects.filter(pk=link.pk).exists()
+
+
+@pytest.mark.django_db
+@responses.activate
+def test_unreachable_issuer_leaves_previous_link_and_rejects_unknown_provider(client, rf):
+    app = configure_oidc(rf)
+    user = User.objects.create_user('original@example.org', 'test')
+    link = SocialAccount.objects.create(user=user, provider=app.provider_id, uid='original')
+    issuer = 'https://unreachable.example'
+    save_settings(rf, credentials(issuer))
+    app.refresh_from_db()
+    responses.get(issuer + '/.well-known/openid-configuration', status=503)
+    assert client.get(reverse('openid_connect_login', args=[app.provider_id])).url == reverse('auth.login')
+    for identifier in ('github', 'oidc-' + '0' * 32):
+        callback = reverse('openid_connect_callback', args=[identifier])
+        assert client.get(callback, {'state': 'unknown'}).status_code == 404
+    assert SocialAccount.objects.filter(pk=link.pk, user=user, provider=link.provider).exists()
 
 
 @pytest.mark.django_db
@@ -213,7 +243,15 @@ def test_admin_switch_and_return_through_oidc_callback(client, settings):
             },
         )
         responses.post(issuer + '/token', json={'access_token': 'test-token', 'token_type': 'Bearer'})
-        responses.get(issuer + '/userinfo', json={'email': alice.email, 'email_verified': True, 'sub': realm})
+        responses.get(
+            issuer + '/userinfo',
+            json={
+                'email': alice.email,
+                'email_verified': True,
+                'sub': realm,
+                'preferred_username': 'oidc-user',
+            },
+        )
         if realm == 'second':
             assert client.get(reverse('openid_connect_callback', args=['openid_connect'])).status_code == 404
             assert 'Login with APC Login' in client.get(reverse('auth.login')).text
@@ -234,7 +272,7 @@ def test_admin_switch_and_return_through_oidc_callback(client, settings):
         client.get(urlparse(callback).path, {'code': 'test-code', 'state': params['state'][0]})
         assert int(client.session['_auth_user_id']) == alice.pk
         links = SocialAccount.objects.filter(user=alice).exclude(pk=github.pk)
-        assert list(links.values_list('uid', flat=True)) == [realm]
+        assert set(links.values_list('uid', flat=True)) == ({'first'} if realm == 'first' else {'first', 'second'})
 
         assert get_social_account_provider_label(alice) == ('APC Login' if realm == 'second' else 'OpenID Connect')
 
@@ -246,9 +284,17 @@ def test_admin_switch_and_return_through_oidc_callback(client, settings):
     admin.staffsession_set.create(date_start=now(), session_key=session.session_key)
     detail = reverse('eventyay_admin:admin.users.edit', kwargs={'id': alice.pk})
     for status in ('Active', 'Inactive provider'):
-        page = BeautifulSoup(client.get(detail).content, 'html.parser')
+        response = client.get(detail)
+        page = BeautifulSoup(response.content, 'html.parser')
         row = page.find('td', string='APC Login').parent
         assert row.select_one('.label').get_text(strip=True) == status
+        assert 'oidc-user' in row.get_text()
+        assert (
+            next(item for item in response.context['connected_accounts'] if item['provider_label'] == 'APC Login')[
+                'email'
+            ]
+            == alice.email
+        )
         if status == 'Active':
             submit_form(client, url, {'openid_connect_login': 'disabled'})
     assert not SocialApp.objects.filter(provider='openid_connect').exists()
@@ -260,7 +306,16 @@ def test_admin_switch_and_return_through_oidc_callback(client, settings):
 def test_malformed_oidc_settings_leave_login_and_admin_available(client, preferred_login_providers):
     gs = GlobalSettingsObject()
     providers = gs.settings.get('login_providers', as_type=dict)
-    gs.settings.set('login_providers', {**providers, 'openid_connect': 'disabled', 'google': 'disabled'})
+    unknown = {'client_id': 'preserved', 'secret': 'unknown-secret'}
+    gs.settings.set(
+        'login_providers',
+        {
+            **providers,
+            'openid_connect': 'disabled',
+            'google': 'disabled',
+            'twitter': unknown,
+        },
+    )
     assert 'Login with Github' in client.get(reverse('auth.login')).text
     admin = User.objects.create_user('admin@example.org', 'test', is_staff=True)
     client.force_login(admin)
@@ -271,11 +326,16 @@ def test_malformed_oidc_settings_leave_login_and_admin_available(client, preferr
     assert not repaired['openid_connect']['state']
     assert repaired['github'] == providers['github']
     assert not repaired['google']['state']
+    assert 'twitter' not in repaired
+    assert 'unknown-secret' not in page.text
     url = reverse('plugins:socialauth:admin.global.social.auth.settings')
     response = submit_form(client, url, {'preferred_provider': 'none', 'save_credentials': 'credentials'})
     assert response.status_code == 302
     assert saved_providers()['github']['client_id'] == providers['github']['client_id']
     assert not saved_providers()['github']['is_preferred']
+    assert saved_providers()['twitter'] == unknown
+    assert saved_providers()['google'] == 'disabled'
+    assert saved_providers()['openid_connect'] == 'disabled'
 
 
 @pytest.mark.django_db
@@ -337,7 +397,7 @@ def test_pending_oidc_signup_uses_current_account_provider(client, rf, settings,
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize('change', ['client', 'secret', 'restore', 'reenable'])
+@pytest.mark.parametrize('change', ['issuer', 'client', 'secret', 'restore', 'reenable'])
 @responses.activate
 def test_old_callback_state_expires_before_token_exchange(client, rf, change):
     issuer = 'https://id.example/realm'
@@ -347,6 +407,35 @@ def test_old_callback_state_expires_before_token_exchange(client, rf, change):
     assert client.get(callback, {'code': 'code', 'state': state}).url == reverse('auth.login')
     assert len(responses.calls) == 1  # Authorization discovery only.
     assert not SocialAccount.objects.filter(provider=app.provider_id).exists()
+
+
+@pytest.mark.django_db
+@responses.activate
+def test_github_callback_keeps_existing_provider_behaviour(client, rf):
+    save_settings(
+        rf,
+        {
+            'save_credentials': 'credentials',
+            'github_client_id': 'github-client',
+            'github_secret': 'github-secret',
+        },
+    )
+    save_settings(rf, {'github_login': 'enabled'})
+    user = User.objects.create_user('github-user@example.org', 'test')
+    EmailAddress.objects.create(user=user, email=user.email, primary=True, verified=True)
+    responses.post('https://github.com/login/oauth/access_token', json={'access_token': 'token'})
+    responses.get('https://api.github.com/user', json={'email': user.email, 'id': 123, 'login': 'github-user'})
+    responses.get(
+        'https://api.github.com/user/emails',
+        json=[
+            {'email': user.email, 'primary': True, 'verified': True},
+        ],
+    )
+    start = client.get(reverse('github_login'))
+    state = parse_qs(urlparse(start.url).query)['state'][0]
+    client.get(reverse('github_callback'), {'code': 'code', 'state': state})
+    assert int(client.session['_auth_user_id']) == user.pk
+    assert SocialAccount.objects.get(provider='github', uid='123').extra_data['login'] == 'github-user'
 
 
 @pytest.mark.django_db
@@ -379,16 +468,16 @@ def test_label_only_edit_keeps_secret_and_stale_forms_expire_after_restore(rf):
 @pytest.mark.django_db
 @pytest.mark.parametrize('preferred', [True, False])
 def test_checkout_modal_uses_oidc_label(rf, preferred):
-    GlobalSettingsObject().settings.set(
-        'login_providers',
+    save_settings(rf, {'openid_connect_login': 'enabled'})
+    assert 'Login with OpenID Connect' not in render_to_string(
+        'pretixpresale/fragment_modals.html', request=rf.get('/')
+    )
+    save_settings(
+        rf,
         {
-            'openid_connect': {
-                'state': True,
-                'client_id': 'client',
-                'secret': 'secret',
-                'display_name': 'Company login',
-                'is_preferred': preferred,
-            }
+            **credentials('https://id.example/realm'),
+            'openid_connect_display_name': 'Company login',
+            'preferred_provider': 'openid_connect' if preferred else 'none',
         },
     )
     html = render_to_string('pretixpresale/fragment_modals.html', request=rf.get('/'))
@@ -396,15 +485,12 @@ def test_checkout_modal_uses_oidc_label(rf, preferred):
 
 
 @pytest.mark.django_db
-def test_oidc_normalization_locks_before_updating():
+def test_admin_context_normalizes_without_rewriting_saved_settings(rf):
     GlobalSettingsObject().settings.set('login_providers', {'openid_connect': {'display_name': 'Latest'}})
-    with CaptureQueriesContext(connection) as queries:
-        view = SocialLoginView()
-    statements = [query['sql'] for query in queries]
-    lock = next(i for i, sql in enumerate(statements) if 'FOR UPDATE' in sql)
-    write = next(i for i, sql in enumerate(statements) if sql.startswith('UPDATE'))
-    assert lock < write
-    assert view.gs.settings.get('login_providers', as_type=dict)['openid_connect']['display_name'] == 'Latest'
+    view = SocialLoginView()
+    view.setup(rf.get('/'))
+    assert view.get_context_data()['login_providers']['openid_connect']['display_name'] == 'Latest'
+    assert saved_providers() == {'openid_connect': {'display_name': 'Latest'}}
 
 
 @pytest.mark.django_db
@@ -504,7 +590,7 @@ def test_unowned_generic_id_is_not_adopted(rf):
     assert not saved_providers()['openid_connect']['issuer']
 
 
-def oidc_authorization(client, issuer, app):
+def oidc_authorization(client, issuer, app, **params):
     responses.get(
         issuer.rstrip('/') + '/.well-known/openid-configuration',
         json={
@@ -515,10 +601,25 @@ def oidc_authorization(client, issuer, app):
             'jwks_uri': 'https://id.example/jwks',
         },
     )
-    start = client.get(reverse('openid_connect_login', args=[app.provider_id]))
+    start = client.get(reverse('openid_connect_login', args=[app.provider_id]), params)
     assert start.status_code == 302
     params = parse_qs(urlparse(start.url).query)
     return reverse('openid_connect_callback', args=[app.provider_id]), params['state'][0]
+
+
+@pytest.mark.django_db
+@responses.activate
+def test_reauthentication_does_not_suspend_an_oidc_account_write(client, rf, settings):
+    settings.SOCIALACCOUNT_REAUTHENTICATION_REQUIRED = True
+    app = configure_oidc(rf)
+    user = User.objects.create_user('connect@example.org', 'test')
+    client.force_login(user)
+    callback, state = oidc_authorization(client, app.settings['server_url'], app, process='connect')
+    responses.post('https://id.example/token', json={'access_token': 'token'})
+    responses.get('https://id.example/userinfo', json={'sub': 'connect'})
+    assert client.get(callback, {'code': 'code', 'state': state}).url == reverse('account_reauthenticate')
+    assert 'account_reauthentication_state' not in client.session
+    assert not SocialAccount.objects.filter(user=user).exists()
 
 
 @pytest.mark.django_db
@@ -558,8 +659,9 @@ def test_slash_issuer_and_id_token(client, rf):
 
 
 @transactional_oidc
+@pytest.mark.parametrize('change', ['issuer', 'client', 'secret', 'restore', 'reenable'])
 @responses.activate
-def test_callback_rejected_if_issuer_changes_during_userinfo(client, rf):
+def test_callback_rejected_if_configuration_changes_during_userinfo(client, rf, change):
     issuer = 'https://id.example/realm'
     app = configure_oidc(rf, issuer)
     user = User.objects.create_user('race@example.org', 'test')
@@ -568,10 +670,10 @@ def test_callback_rejected_if_issuer_changes_during_userinfo(client, rf):
     callback, state = oidc_authorization(client, issuer, app)
     responses.post('https://id.example/token', json={'access_token': 'token'})
 
-    def replace_issuer():
+    def replace_configuration():
         close_old_connections()
         try:
-            save_settings(rf, credentials('https://replacement.example'))
+            change_oidc_configuration(rf, issuer, change)
         finally:
             connections.close_all()
 
@@ -579,7 +681,7 @@ def test_callback_rejected_if_issuer_changes_during_userinfo(client, rf):
         # The administrative transaction commits on a different DB connection
         # while this callback is still fetching data, before it takes the lock.
         with ThreadPoolExecutor(max_workers=1) as pool:
-            pool.submit(replace_issuer).result(timeout=10)
+            pool.submit(replace_configuration).result(timeout=10)
         return (
             200,
             {'Content-Type': 'application/json'},
@@ -588,66 +690,146 @@ def test_callback_rejected_if_issuer_changes_during_userinfo(client, rf):
 
     responses.add_callback(responses.GET, 'https://id.example/userinfo', callback=change_issuer)
     response = client.get(callback, {'code': 'code', 'state': state})
-    assert response.status_code == 404
-    assert saved_providers()['openid_connect']['issuer'] == 'https://replacement.example'
+    assert response.url == reverse('auth.login')
     assert list(SocialAccount.objects.filter(user=user)) == [unrelated]
 
 
 @transactional_oidc
 @responses.activate
-def test_callback_holds_settings_lock_before_lookup_and_save(client, rf, monkeypatch):
-    if not connection.features.has_select_for_update_nowait:
-        pytest.skip('Requires database row locking with NOWAIT')
+def test_independent_callbacks_complete_concurrently_and_block_admin_cutover(client, rf):
     issuer = 'https://id.example/realm'
     app = configure_oidc(rf, issuer)
-    user = User.objects.create_user('lock@example.org', 'test')
-    unrelated = SocialAccount.objects.create(user=user, provider='github', uid='user')
-    EmailAddress.objects.create(user=user, email=user.email, primary=True, verified=True)
-    callback, state = oidc_authorization(client, issuer, app)
-    responses.post('https://id.example/token', json={'access_token': 'token'})
-    responses.get(
-        'https://id.example/userinfo',
-        json={
-            'sub': 'user',
-            'email': user.email,
-            'email_verified': True,
-        },
-    )
+    other_client = Client()
+    users = [User.objects.create_user(f'concurrent-{i}@example.org', 'test') for i in range(2)]
+    unrelated = SocialAccount.objects.create(user=users[0], provider='github', uid='first')
+    for user in users:
+        EmailAddress.objects.create(user=user, email=user.email, primary=True, verified=True)
 
-    def probe_lock():
-        close_old_connections()
+    callback, first_state = oidc_authorization(client, issuer, app)
+    _, second_state = oidc_authorization(other_client, issuer, app)
+    responses.post('https://id.example/token', json={'access_token': 'first'})
+    responses.post('https://id.example/token', json={'access_token': 'second'})
+    for subject, user in zip(('first', 'second'), users, strict=True):
+        responses.get(
+            'https://id.example/userinfo',
+            json={
+                'sub': subject,
+                'email': user.email,
+                'email_verified': True,
+            },
+        )
+
+    first_ready, release_first = Event(), Event()
+
+    def pause_first(sender, request, sociallogin, **kwargs):
+        if sociallogin.account.uid == 'first':
+            first_ready.set()
+            assert release_first.wait(timeout=10)
+
+    def finish_first():
         try:
-            with transaction.atomic():
-                GlobalSettingsObject_SettingsStore.objects.select_for_update(nowait=True).get(key='login_providers')
-        except OperationalError as exc:
-            assert (getattr(exc.__cause__, 'sqlstate', None) or getattr(exc.__cause__, 'pgcode', None)) == '55P03'
-            return True
+            return client.get(callback, {'code': 'code', 'state': first_state})
         finally:
             connections.close_all()
-        return False
 
-    seen = []
-    original_lookup, original_save = SocialLogin.lookup, SocialLogin.save
-
-    def lookup(login):
+    pre_social_login.connect(pause_first)
+    try:
         with ThreadPoolExecutor(max_workers=1) as pool:
-            assert pool.submit(probe_lock).result(timeout=10)
-        seen.append('lookup')
-        return original_lookup(login)
+            first = pool.submit(finish_first)
+            try:
+                assert first_ready.wait(timeout=10)
+                with pytest.raises(OperationalError) as blocked, transaction.atomic():
+                    GlobalSettingsObject_SettingsStore.objects.select_for_update(nowait=True).get(key='login_providers')
+                assert blocked.value.__cause__.sqlstate == '55P03'
+                other_client.get(callback, {'code': 'code', 'state': second_state})
+                assert int(other_client.session['_auth_user_id']) == users[1].pk
+                assert SocialAccount.objects.filter(provider=app.provider_id, user=users[1]).exists()
+                assert not first.done()
+            finally:
+                release_first.set()
+            first.result(timeout=10)
+    finally:
+        pre_social_login.disconnect(pause_first)
 
-    def save(login, request, **kwargs):
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            assert pool.submit(probe_lock).result(timeout=10)
-        seen.append('save')
-        return original_save(login, request, **kwargs)
-
-    monkeypatch.setattr(SocialLogin, 'lookup', lookup)
-    monkeypatch.setattr(SocialLogin, 'save', save)
-    client.get(callback, {'code': 'code', 'state': state})
-    assert seen == ['lookup', 'save']
-    assert SocialAccount.objects.filter(user=user, provider=app.provider_id).exists()
+    assert int(client.session['_auth_user_id']) == users[0].pk
     save_settings(rf, credentials('https://replacement.example'))
-    assert list(SocialAccount.objects.filter(user=user)) == [unrelated]
+    assert set(SocialAccount.objects.filter(provider=app.provider_id).values_list('user_id', flat=True)) == {
+        user.pk for user in users
+    }
+    assert SocialAccount.objects.filter(pk=unrelated.pk).exists()
+
+
+@transactional_oidc
+@responses.activate
+def test_simultaneous_pending_signups_create_one_account(client, rf, settings):
+    settings.EVENTYAY_REGISTRATION = True
+    app = configure_oidc(rf)
+    issuer = app.settings['server_url']
+    clients = [client, Client()]
+    responses.post('https://id.example/token', json={'access_token': 'token'})
+    responses.get('https://id.example/userinfo', json={'sub': 'same-subject'})
+    signup = reverse('socialaccount_signup')
+    for browser in clients:
+        callback, state = oidc_authorization(browser, issuer, app)
+        assert browser.get(callback, {'code': 'code', 'state': state}).url == signup
+    start = Barrier(2)
+
+    def submit(browser, email):
+        try:
+            start.wait(timeout=10)
+            return browser.post(signup, {'email': email}).url
+        finally:
+            connections.close_all()
+
+    emails = ['one@example.org', 'two@example.org']
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        redirects = [pool.submit(submit, browser, email) for browser, email in zip(clients, emails, strict=True)]
+        assert [future.result(timeout=10) for future in redirects].count(reverse('auth.login')) == 1
+
+    account = SocialAccount.objects.get(provider=app.provider_id, uid='same-subject')
+    assert list(User.objects.filter(email__in=emails).values_list('pk', flat=True)) == [account.user_id]
+
+
+@transactional_oidc
+@pytest.mark.parametrize('subjects', [('same', 'same'), ('first', 'second')])
+@responses.activate
+def test_simultaneous_oidc_auto_signups_create_one_user(client, rf, settings, subjects):
+    settings.EVENTYAY_REGISTRATION = True
+    app = configure_oidc(rf)
+    email = 'oidc-signup@example.org'
+    browsers = [client, Client()]
+    states = [oidc_authorization(browser, app.settings['server_url'], app) for browser in browsers]
+    for subject in subjects:
+        responses.post('https://id.example/token', json={'access_token': subject})
+    userinfo_ready = Barrier(2)
+
+    def userinfo(request):
+        subject = request.headers['Authorization'].removeprefix('Bearer ')
+        userinfo_ready.wait(timeout=10)
+        claims = {'sub': subject, 'email': email, 'email_verified': True}
+        return 200, {'Content-Type': 'application/json'}, json.dumps(claims)
+
+    responses.add_callback(responses.GET, 'https://id.example/userinfo', callback=userinfo)
+
+    def finish(browser, callback, state):
+        try:
+            browser.get(callback, {'code': 'code', 'state': state})
+            return int(browser.session['_auth_user_id'])
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [
+            pool.submit(finish, browser, callback, state)
+            for browser, (callback, state) in zip(browsers, states, strict=True)
+        ]
+        auth_users = [future.result(timeout=10) for future in results]
+
+    user = User.objects.get(email=email)
+    assert auth_users == [user.pk, user.pk]
+    assert set(SocialAccount.objects.filter(user=user, provider=app.provider_id).values_list('uid', flat=True)) == set(
+        subjects
+    )
 
 
 @pytest.mark.django_db

@@ -58,6 +58,7 @@ def get_social_account_provider_label(user: User) -> str:
         oidc = login_providers.get('openid_connect')
         if isinstance(oidc, dict) and oidc.get('provider_id', 'openid_connect') == provider_id:
             return oidc.get('display_name') or 'OpenID Connect'
+        return 'OpenID Connect'
     # Get the first matching provider name from django-allauth's registry.
     return next((name for pid, name in providers.registry.as_choices() if pid == provider_id), provider_id)
 
