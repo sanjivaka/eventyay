@@ -115,11 +115,14 @@ def logged_in_user(client):
 def test_admin_lifecycle_keeps_app_active_only_when_enabled(admin):
     save_oidc(admin, label='Company SSO')
     assert not SocialApp.objects.filter(provider='openid_connect').exists()
-    response = admin.get(reverse('plugins:socialauth:admin.global.social.auth.settings'))
+    settings_url = reverse('plugins:socialauth:admin.global.social.auth.settings')
+    response = admin.get(settings_url)
+    assert b'<details id="oidc-configuration">' in response.content
     assert b's3cret' not in response.content
     assert provider_id(ISSUER).encode() in response.content
 
     post_settings(admin, openid_connect_login='enabled')
+    assert b'<details id="oidc-configuration" open>' in admin.get(settings_url).content
     app = SocialApp.objects.get(provider='openid_connect')
     assert app.provider_id == provider_id(ISSUER)
     assert (app.name, app.client_id, app.secret) == ('Company SSO', 'eventyay', 's3cret')
