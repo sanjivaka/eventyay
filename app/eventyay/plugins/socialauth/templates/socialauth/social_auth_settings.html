@@ -28,10 +28,15 @@
                         {% for provider, settings in login_providers.items %}
                             <tr class="{% if settings.state %}success{% else %}default{% endif %}">
                                 <td>
+                                    {% if provider == "openid_connect" %}
+                                        <strong>OpenID Connect</strong>
+                                        <p>{% trans "Login with an OpenID Connect provider such as Keycloak" %}</p>
+                                    {% else %}
                                     {% with provider|capfirst as provider_capitalized %}
                                         <strong>{% trans provider_capitalized %}</strong>
                                         <p>{% blocktrans %}Login with {{ provider_capitalized }}{% endblocktrans %}</p>
                                     {% endwith %}
+                                    {% endif %}
                                 </td>
                                 <td class="text-right flip" width="20%">
                                     {% if settings.state %}
@@ -59,7 +64,38 @@
                                     {% endif %}
                                 </td>
                             </tr>
-                            {% if settings.state %}
+                            {% if provider == "openid_connect" %}
+                            <tr>
+                                <td colspan="3">
+                                    <div class="form-group">
+                                        <label class="col-sm-3 control-label" for="oidc-issuer">{% trans "Issuer URL" %}</label>
+                                        <div class="col-sm-9">
+                                            <input type="url" class="form-control" id="oidc-issuer" name="openid_connect_issuer" value="{{ settings.issuer }}" placeholder="https://id.example.com/realms/eventyay" {% if settings.state %}readonly{% endif %}>
+                                            <p class="help-block">{% trans "Enter the issuer exactly as published in the provider's discovery document. Disable OpenID Connect to change the issuer or client ID; a new issuer starts a new set of account links." %}</p>
+                                        </div>
+                                    </div>
+                                    <div class="form-group">
+                                        <label class="col-sm-3 control-label" for="oidc-client-id">{% trans "Client ID" %}</label>
+                                        <div class="col-sm-9">
+                                            <input type="text" class="form-control" id="oidc-client-id" name="openid_connect_client_id" value="{{ settings.client_id }}" {% if settings.state %}readonly{% endif %}>
+                                        </div>
+                                    </div>
+                                    <div class="form-group">
+                                        <label class="col-sm-3 control-label" for="oidc-secret">{% trans "Secret" %}</label>
+                                        <div class="col-sm-9">
+                                            <input type="password" class="form-control" id="oidc-secret" name="openid_connect_secret" autocomplete="new-password" {% if settings.secret %}placeholder="{% trans "Leave empty to keep the saved secret" %}"{% endif %}>
+                                        </div>
+                                    </div>
+                                    <div class="form-group">
+                                        <label class="col-sm-3 control-label" for="oidc-label">{% trans "Button label" %}</label>
+                                        <div class="col-sm-9">
+                                            <input type="text" class="form-control" id="oidc-label" name="openid_connect_label" value="{{ settings.label }}" maxlength="40" placeholder="OpenID Connect">
+                                        </div>
+                                    </div>
+                                    {% if oidc_callback_url %}<p class="col-sm-offset-3 col-sm-9 help-block">{% trans "Redirect URI to register with the provider:" %} <code>{{ oidc_callback_url }}</code></p>{% endif %}
+                                </td>
+                            </tr>
+                            {% elif settings.state %}
                             <tr>
                                 <td colspan="3">
                                     <div class="form-group">

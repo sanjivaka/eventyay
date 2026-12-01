@@ -4,6 +4,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 from allauth.socialaccount.adapter import get_adapter
 from allauth.socialaccount.models import SocialApp
+from allauth.utils import build_absolute_uri
 from django.conf import settings
 from django.contrib import messages
 from django.http import HttpRequest, HttpResponse
@@ -19,6 +20,7 @@ from eventyay.base.settings import GlobalSettingsObject
 from eventyay.common.consts import KEY_SOCIAL_KEEP_LOGGED_IN
 from eventyay.control.permissions import AdministratorPermissionRequiredMixin
 
+from .oidc import OIDC, is_valid_issuer, oidc_app_defaults, oidc_provider_id
 from .schemas.login_providers import LoginProviders
 from .schemas.oauth2_params import OAuth2Params
 
@@ -127,6 +129,9 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
             p.get('state', False) and p.get('is_preferred', False) for p in login_providers.values()
         )
         context['tickets_domain'] = urljoin(settings.SITE_URL, settings.BASE_PATH).rstrip('/')
+        if issuer := (login_providers.get(OIDC) or {}).get('issuer'):
+            callback = reverse('openid_connect_callback', kwargs={'provider_id': oidc_provider_id(issuer)})
+            context['oidc_callback_url'] = build_absolute_uri(self.request, callback)
         return context
 
     def post(self, request, *args, **kwargs):
@@ -136,7 +141,9 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
         self._apply_preferred_provider(request, login_providers)
 
         for provider in LoginProviders.model_fields.keys():
-            if setting_state == self.SettingState.CREDENTIALS:
+            if provider == OIDC:
+                self.update_oidc(request, login_providers.setdefault(OIDC, {}), setting_state)
+            elif setting_state == self.SettingState.CREDENTIALS:
                 self.update_credentials(request, provider, login_providers)
             else:
                 self.update_provider_state(request, provider, login_providers)
@@ -213,6 +220,33 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
                             'secret': secret,
                         },
                     )
+
+    def update_oidc(self, request, config, setting_state):
+        """An active SocialApp exists only while enabled with a complete, valid configuration."""
+        action = request.POST.get(f'{OIDC}_login', '').lower()
+        if action == self.SettingState.DISABLED:
+            config.update(state=False, is_preferred=False)
+            SocialApp.objects.filter(provider=OIDC).delete()  # account links are kept
+            return
+        if setting_state == self.SettingState.CREDENTIALS:
+            issuer = request.POST.get(f'{OIDC}_issuer', config.get('issuer', ''))
+            client_id = request.POST.get(f'{OIDC}_client_id', config.get('client_id', ''))
+            if config.get('state') and (issuer, client_id) != (config.get('issuer'), config.get('client_id')):
+                messages.error(request, _('Disable OpenID Connect before changing the issuer or client ID.'))
+                return
+            if issuer and not is_valid_issuer(issuer):
+                messages.error(request, _('Enter an HTTPS issuer URL without query or fragment.'))
+                return
+            config.update(issuer=issuer, client_id=client_id)
+            config['label'] = request.POST.get(f'{OIDC}_label', config.get('label', '')).strip()[:40]
+            config['secret'] = request.POST.get(f'{OIDC}_secret') or config.get('secret', '')
+        elif action == self.SettingState.ENABLED:
+            if not (is_valid_issuer(config.get('issuer', '')) and config.get('client_id') and config.get('secret')):
+                messages.error(request, _('Save the issuer URL, client ID and secret before enabling OpenID Connect.'))
+                return
+            config['state'] = True
+        if config.get('state'):
+            SocialApp.objects.update_or_create(provider=OIDC, defaults=oidc_app_defaults(config))
 
     def get_success_url(self) -> str:
         return reverse('plugins:socialauth:admin.global.social.auth.settings')
