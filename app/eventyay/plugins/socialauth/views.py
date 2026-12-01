@@ -178,10 +178,7 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
         client_id_value = request.POST.get(f'{provider}_client_id', '')
         secret_value = request.POST.get(f'{provider}_secret', '')
 
-        config = login_providers[provider]
-        if client_id_value and secret_value and (client_id_value, secret_value) != (
-            config['client_id'], config['secret'],
-        ):
+        if client_id_value and secret_value:
             login_providers[provider]['client_id'] = client_id_value
             login_providers[provider]['secret'] = secret_value
 

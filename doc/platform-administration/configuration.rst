@@ -42,6 +42,11 @@ user. If the matching local email is unverified and the user has a usable
 password, Allauth invalidates that password before inserting the social account
 link. If the link insert fails, for example after a concurrent link wins,
 the password change can persist even though the sign-in fails.
+Allauth also treats an email without an ``EmailAddress`` record as
+unverified. This applies to accounts created before Allauth was integrated
+unless the ``backfill_emailaddress`` management command has created their
+records. Such an account is linked and any usable password is invalidated,
+but the sign-in then waits for email verification.
 
 .. toctree::
    :maxdepth: 1

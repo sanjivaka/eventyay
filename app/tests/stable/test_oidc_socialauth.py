@@ -1,5 +1,6 @@
 """Generic OpenID Connect login through stock allauth, with the IdP mocked at the HTTP layer."""
 
+import base64
 import hashlib
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -8,10 +9,11 @@ from urllib.parse import parse_qs, urlparse
 
 import jwt
 import pytest
+import requests
 import responses
 from allauth.account.models import EmailAddress
 from allauth.socialaccount.models import SocialAccount, SocialApp
-from django.db import connection, connections
+from django.db import IntegrityError, connection, connections
 from django.test import Client, RequestFactory, TestCase
 from django.urls import reverse
 
@@ -90,12 +92,19 @@ def mock_idp(rsps, issuer=ISSUER, sub='alice', email='alice@example.com', userin
     rsps.get(metadata['userinfo_endpoint'], json=userinfo if userinfo is not None else claims)
 
 
-def oidc_login(client, app):
+def authorize(client):
     response = client.get(reverse('plugins:socialauth:social.oauth.login', args=['openid_connect']))
     response = client.get(response['Location'])
-    state = parse_qs(urlparse(response['Location']).query)['state'][0]
-    callback = reverse('openid_connect_callback', kwargs={'provider_id': app.provider_id})
-    return client.get(callback, {'code': 'code', 'state': state})
+    return parse_qs(urlparse(response['Location']).query)
+
+
+def callback(client, app, state):
+    url = reverse('openid_connect_callback', kwargs={'provider_id': app.provider_id})
+    return client.get(url, {'code': 'code', 'state': state})
+
+
+def oidc_login(client, app):
+    return callback(client, app, authorize(client)['state'][0])
 
 
 def logged_in_user(client):
@@ -276,9 +285,8 @@ def test_backchannel_redirects_and_plain_http_are_refused(admin, client, idp, ca
 def test_plain_http_browser_endpoints_are_refused(admin, client, idp, endpoint):
     app = configure(admin)
     mock_idp(idp, discovery={endpoint: 'http://id.example.com/browser'})
-    client.raise_request_exception = False
-    response = client.get(reverse('openid_connect_login', kwargs={'provider_id': app.provider_id}))
-    assert response.status_code == 500
+    with pytest.raises(requests.exceptions.InvalidURL, match='requires HTTPS'):
+        client.get(reverse('openid_connect_login', kwargs={'provider_id': app.provider_id}))
 
 
 @pytest.mark.django_db
@@ -419,23 +427,64 @@ def test_preference_only_does_not_save_social_app(admin, monkeypatch):
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize(('issuer', 'client_id', 'secret', 'expected'), [
-    (ISSUER, 'eventyay', '', 's3cret'),
-    (OTHER_ISSUER, 'eventyay', '', ''),
-    (ISSUER, 'different-client', '', ''),
-    (OTHER_ISSUER, 'different-client', 'replacement', 'replacement'),
-])
-def test_blank_secret_is_reused_only_for_same_registration(admin, issuer, client_id, secret, expected):
+@pytest.mark.parametrize(('issuer', 'client_id'), [(OTHER_ISSUER, 'eventyay'), (ISSUER, 'different-client')])
+def test_blank_secret_is_not_reused_for_a_new_registration(admin, issuer, client_id):
+    # Reuse for the same registration is covered by the lifecycle test.
     save_oidc(admin)
-    save_oidc(admin, issuer=issuer, client_id=client_id, secret=secret)
-    assert oidc_config()['secret'] == expected
+    save_oidc(admin, issuer=issuer, client_id=client_id, secret='')
+    assert oidc_config()['secret'] == ''
 
 
 @pytest.mark.django_db
 def test_mismatched_discovery_is_rejected_before_endpoints_are_used(admin, client, idp):
     app = configure(admin)
     mock_idp(idp, discovery={'issuer': OTHER_ISSUER})
-    client.raise_request_exception = False
-    response = client.get(reverse('openid_connect_login', kwargs={'provider_id': app.provider_id}))
-    assert 'Location' not in response
+    with pytest.raises(requests.exceptions.InvalidURL, match='does not match'):
+        client.get(reverse('openid_connect_login', kwargs={'provider_id': app.provider_id}))
     assert [call.request.url for call in idp.calls] == [ISSUER + '/.well-known/openid-configuration']
+
+
+@pytest.mark.django_db
+def test_discovery_changed_before_callback_is_rejected_before_token_request(admin, client, idp):
+    app = configure(admin)
+    mock_idp(idp)
+    state = authorize(client)['state'][0]
+    idp.reset()
+    mock_idp(idp, discovery={'issuer': OTHER_ISSUER, 'token_endpoint': 'https://evil.example/token'})
+    with pytest.raises(requests.exceptions.InvalidURL, match='does not match'):
+        callback(client, app, state)
+    assert [call.request.url for call in idp.calls] == [ISSUER + '/.well-known/openid-configuration']
+    assert logged_in_user(client) is None
+    assert not SocialAccount.objects.filter(provider=app.provider_id).exists()
+
+
+@pytest.mark.django_db
+def test_pkce_verifier_is_sent_to_token_endpoint(admin, client, idp):
+    app = configure(admin)
+    mock_idp(idp)
+    params = authorize(client)
+    callback(client, app, params['state'][0])
+    token_request = next(call.request for call in idp.calls if call.request.url == IDP + '/token')
+    verifier = parse_qs(token_request.body)['code_verifier'][0]
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b'=').decode()
+    assert params['code_challenge_method'] == ['S256']
+    assert params['code_challenge'] == [challenge]
+    assert logged_in_user(client) is not None
+
+
+@pytest.mark.django_db
+def test_failed_account_link_rolls_back_signup(admin, client, idp, monkeypatch):
+    app = configure(admin)
+    mock_idp(idp, sub='race', email='race@example.com')
+    save = SocialAccount.save
+
+    def concurrent_link_wins(account, *args, **kwargs):
+        if account.pk is None:
+            winner = User.objects.create_user('winner@example.com', 'pw')
+            SocialAccount.objects.bulk_create([SocialAccount(user=winner, provider=account.provider, uid=account.uid)])
+        save(account, *args, **kwargs)
+
+    monkeypatch.setattr(SocialAccount, 'save', concurrent_link_wins)
+    with pytest.raises(IntegrityError):
+        oidc_login(client, app)
+    assert not User.objects.filter(email='race@example.com').exists()

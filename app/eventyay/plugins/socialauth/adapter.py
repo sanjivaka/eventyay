@@ -45,7 +45,7 @@ class OIDCBackchannelSession(requests.Session):
                 raise requests.exceptions.InvalidURL(
                     'OpenID Connect discovery issuer does not match the configured issuer.'
                 )
-            # Browsers are sent to these endpoints: codes must not travel over HTTP.
+            # Browsers are sent here with authorization or logout requests; do not expose them over HTTP.
             browser_urls = [config.get('authorization_endpoint'), config.get('end_session_endpoint') or 'https:']
             if any(urlsplit(str(url)).scheme != 'https' for url in browser_urls):
                 raise requests.exceptions.InvalidURL('OpenID Connect requires HTTPS.')
