@@ -2,6 +2,8 @@
 
 import hashlib
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from urllib.parse import parse_qs, urlparse
 
 import jwt
@@ -9,14 +11,16 @@ import pytest
 import responses
 from allauth.account.models import EmailAddress
 from allauth.socialaccount.models import SocialAccount, SocialApp
-from django.test import Client, RequestFactory
+from django.db import connection, connections
+from django.test import Client, RequestFactory, TestCase
 from django.urls import reverse
 
 from eventyay.base.models import User
 from eventyay.base.models.auth import StaffSession
-from eventyay.base.settings import GlobalSettingsObject
+from eventyay.base.settings import GlobalSettingsObject, GlobalSettingsObject_SettingsStore
 from eventyay.eventyay_common.templatetags.auth_login_tags import get_login_context
 from eventyay.plugins.socialauth.oidc import active_social_providers, social_provider_label
+from eventyay.plugins.socialauth.views import SocialLoginView
 
 
 ISSUER = 'https://id.example.com/realms/eventyay'
@@ -44,7 +48,8 @@ def idp():
 
 
 def post_settings(client, **data):
-    return client.post(reverse('plugins:socialauth:admin.global.social.auth.settings'), data)
+    with TestCase.captureOnCommitCallbacks(execute=True):
+        return client.post(reverse('plugins:socialauth:admin.global.social.auth.settings'), data)
 
 
 def save_oidc(client, issuer=ISSUER, client_id='eventyay', secret='s3cret', label=''):
@@ -139,7 +144,7 @@ def test_admin_lifecycle_keeps_app_active_only_when_enabled(admin):
 
     save_oidc(admin, issuer=OTHER_ISSUER, client_id='other', secret='')
     assert not SocialApp.objects.filter(provider='openid_connect').exists()
-    assert (oidc_config()['issuer'], oidc_config()['secret']) == (OTHER_ISSUER, 'rotated')
+    assert (oidc_config()['issuer'], oidc_config()['secret']) == (OTHER_ISSUER, '')
 
 
 @pytest.mark.django_db
@@ -209,36 +214,11 @@ def test_signup_and_verified_email_linking(admin, client, idp):
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize('mismatch', ['userinfo_sub', 'discovery_issuer'])
-def test_inconsistent_identity_does_not_touch_linked_account(admin, client, idp, mismatch):
+def test_inconsistent_identity_does_not_touch_linked_account(admin, client, idp):
     app = configure(admin)
     user = User.objects.create_user('alice@example.com', 'pw')
     account = SocialAccount.objects.create(user=user, provider=app.provider_id, uid='alice', extra_data={'x': 1})
-    if mismatch == 'userinfo_sub':
-        mock_idp(idp, sub='mallory', userinfo={'sub': 'alice', 'email': 'evil@example.com'})
-    else:
-        mock_idp(idp, issuer=ISSUER)
-        idp.replace(
-            responses.GET,
-            ISSUER + '/.well-known/openid-configuration',
-            json={
-                'issuer': OTHER_ISSUER,
-                'authorization_endpoint': IDP + '/auth',
-                'token_endpoint': IDP + '/token',
-                'userinfo_endpoint': IDP + '/userinfo',
-                'jwks_uri': IDP + '/jwks',
-            },
-        )
-        idp.replace(
-            responses.POST,
-            IDP + '/token',
-            json={
-                'access_token': 'at',
-                'id_token': jwt.encode(
-                    {'iss': OTHER_ISSUER, 'aud': 'eventyay', 'exp': int(time.time()) + 300, 'sub': 'alice'}, KEY
-                ),
-            },
-        )
+    mock_idp(idp, sub='mallory', userinfo={'sub': 'alice', 'email': 'evil@example.com'})
     last_login = account.last_login
     response = oidc_login(client, app)
     account.refresh_from_db()
@@ -325,3 +305,137 @@ def test_new_issuer_does_not_reach_old_links(admin, client, idp):
     mock_idp(idp)
     oidc_login(client, restored)
     assert logged_in_user(client) == str(old_user.pk)
+
+
+@pytest.mark.django_db
+def test_settings_get_does_not_create_row(admin):
+    GlobalSettingsObject().settings.flush()
+    assert admin.get(reverse('plugins:socialauth:admin.global.social.auth.settings')).status_code == 200
+    assert not GlobalSettingsObject_SettingsStore.objects.filter(key='login_providers').exists()
+
+
+@pytest.mark.django_db
+def test_settings_write_failure_rolls_back_both_changes(admin, monkeypatch):
+    save_oidc(admin)
+    before = GlobalSettingsObject_SettingsStore.objects.get(key='login_providers').value
+    save = GlobalSettingsObject_SettingsStore.save
+
+    def fail_after_save(row, *args, **kwargs):
+        save(row, *args, **kwargs)
+        raise RuntimeError('settings write failed')
+
+    monkeypatch.setattr(GlobalSettingsObject_SettingsStore, 'save', fail_after_save)
+    with pytest.raises(RuntimeError, match='settings write failed'):
+        post_settings(admin, openid_connect_login='enabled')
+
+    assert GlobalSettingsObject_SettingsStore.objects.get(key='login_providers').value == before
+    assert not SocialApp.objects.filter(provider='openid_connect').exists()
+
+
+@pytest.fixture
+def committed_login_settings(django_db_setup, django_db_blocker):
+    # Separate connections need real commits. Clean up the touched rows without
+    # flushing Eventyay's database, which includes unmanaged tables.
+    with django_db_blocker.unblock():
+        rows = GlobalSettingsObject_SettingsStore.objects.filter(key='login_providers')
+        apps = SocialApp.objects.filter(provider='openid_connect')
+        assert not rows.exists() and not apps.exists()
+        try:
+            yield
+        finally:
+            apps.delete()
+            rows.delete()
+            GlobalSettingsObject().settings.flush()
+
+
+@pytest.mark.parametrize(('first', 'second', 'enabled'), [
+    ('enabled', 'disabled', False),
+    ('enabled', 'enabled', True),
+    ('credentials', 'enabled', True),
+])
+def test_concurrent_settings_posts_are_serialized(committed_login_settings, monkeypatch, first, second, enabled):
+    def submit(action, pause=False):
+        data = {'openid_connect_login': action}
+        if action == 'credentials':
+            data.update(
+                save_credentials='credentials', openid_connect_issuer=ISSUER,
+                openid_connect_client_id='eventyay', openid_connect_secret='s3cret',
+            )
+        if pause:
+            data['pause_first'] = '1'
+        request = RequestFactory().post('/', data)
+        try:
+            with connection.execute_wrapper(signal_lock_attempt):
+                return SocialLoginView().post(request).status_code
+        finally:
+            connections.close_all()
+
+    app_updated = Event()
+    second_reached_lock = Event()
+    release_first = Event()
+    update = SocialLoginView.update_oidc
+    row_table = GlobalSettingsObject_SettingsStore._meta.db_table
+
+    def pause_first(view, request, config, setting_state):
+        update(view, request, config, setting_state)
+        if request.POST.get('pause_first'):
+            app_updated.set()
+            assert release_first.wait(10)
+
+    def signal_lock_attempt(execute, sql, params, many, context):
+        if row_table in sql and 'FOR UPDATE' in sql and app_updated.is_set():
+            second_reached_lock.set()
+        return execute(sql, params, many, context)
+
+    if first != 'credentials':
+        assert submit('credentials') == 302
+
+    monkeypatch.setattr(SocialLoginView, 'update_oidc', pause_first)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first_post = pool.submit(submit, first, True)
+        try:
+            assert app_updated.wait(10)
+            second_post = pool.submit(submit, second)
+            assert second_reached_lock.wait(10)
+        finally:
+            release_first.set()
+        assert first_post.result(timeout=10) == second_post.result(timeout=10) == 302
+
+    assert GlobalSettingsObject_SettingsStore.objects.filter(key='login_providers').count() == 1
+    assert oidc_config()['state'] is enabled
+    assert SocialApp.objects.filter(provider='openid_connect').count() == int(enabled)
+
+
+@pytest.mark.django_db
+def test_preference_only_does_not_save_social_app(admin, monkeypatch):
+    configure(admin)
+
+    def unexpected_save(*args, **kwargs):
+        pytest.fail('A preference change attempted to save a SocialApp')
+
+    monkeypatch.setattr(SocialApp, 'save', unexpected_save)
+    assert post_settings(admin, preferred_provider='openid_connect').status_code == 302
+    assert oidc_config()['is_preferred'] is True
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(('issuer', 'client_id', 'secret', 'expected'), [
+    (ISSUER, 'eventyay', '', 's3cret'),
+    (OTHER_ISSUER, 'eventyay', '', ''),
+    (ISSUER, 'different-client', '', ''),
+    (OTHER_ISSUER, 'different-client', 'replacement', 'replacement'),
+])
+def test_blank_secret_is_reused_only_for_same_registration(admin, issuer, client_id, secret, expected):
+    save_oidc(admin)
+    save_oidc(admin, issuer=issuer, client_id=client_id, secret=secret)
+    assert oidc_config()['secret'] == expected
+
+
+@pytest.mark.django_db
+def test_mismatched_discovery_is_rejected_before_endpoints_are_used(admin, client, idp):
+    app = configure(admin)
+    mock_idp(idp, discovery={'issuer': OTHER_ISSUER})
+    client.raise_request_exception = False
+    response = client.get(reverse('openid_connect_login', kwargs={'provider_id': app.provider_id}))
+    assert 'Location' not in response
+    assert [call.request.url for call in idp.calls] == [ISSUER + '/.well-known/openid-configuration']

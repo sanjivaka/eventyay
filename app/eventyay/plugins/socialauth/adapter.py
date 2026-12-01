@@ -21,11 +21,16 @@ from eventyay.base.settings import GlobalSettingsObject
 
 from .oidc import OIDC
 
+
 logger = logging.getLogger(__name__)
 
 
 class OIDCBackchannelSession(requests.Session):
     """Carries secrets, codes and tokens; token-endpoint ID tokens are trusted unsigned: HTTPS, no redirects."""
+
+    def __init__(self, issuer):
+        super().__init__()
+        self.issuer = issuer
 
     def send(self, request, **kwargs):
         if urlsplit(request.url).scheme != 'https':
@@ -35,7 +40,12 @@ class OIDCBackchannelSession(requests.Session):
         if response.is_redirect:
             raise requests.exceptions.TooManyRedirects('OpenID Connect redirects are not followed.')
         if response.ok and request.url.endswith('/.well-known/openid-configuration'):
-            config = response.json()  # browsers are sent to these endpoints: codes must not travel over HTTP
+            config = response.json()
+            if not self.issuer or config.get('issuer') != self.issuer:
+                raise requests.exceptions.InvalidURL(
+                    'OpenID Connect discovery issuer does not match the configured issuer.'
+                )
+            # Browsers are sent to these endpoints: codes must not travel over HTTP.
             browser_urls = [config.get('authorization_endpoint'), config.get('end_session_endpoint') or 'https:']
             if any(urlsplit(str(url)).scheme != 'https' for url in browser_urls):
                 raise requests.exceptions.InvalidURL('OpenID Connect requires HTTPS.')
@@ -109,8 +119,12 @@ class CustomSocialAccountAdapter(DefaultSocialAccountAdapter):
             contact = 'webmaster@eventyay.com'
         user_agent = f'eventyay/1.0 ({site_url}; {contact})'
 
-        url_name = getattr(getattr(dj_request, 'resolver_match', None), 'url_name', None) or ''
-        session = OIDCBackchannelSession() if url_name.startswith('openid_connect_') else requests.Session()
+        match = dj_request.resolver_match
+        if match and (match.url_name or '').startswith('openid_connect_'):
+            app = self.get_app(dj_request, provider=match.kwargs['provider_id'])
+            session = OIDCBackchannelSession(app.settings.get('issuer'))
+        else:
+            session = requests.Session()
         session.headers.update({'User-Agent': user_agent})
         session.request = functools.partial(session.request, timeout=app_settings.REQUESTS_TIMEOUT)
         return session
