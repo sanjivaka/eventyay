@@ -1,4 +1,3 @@
-import json
 import logging
 from enum import StrEnum
 from urllib.parse import parse_qs, urljoin, urlparse
@@ -18,11 +17,11 @@ from django.views.generic import TemplateView, View
 from pydantic import ValidationError
 
 from eventyay.base.operational_logging import OUTCOME_FAILURE, log_event
-from eventyay.base.settings import GlobalSettingsObject, GlobalSettingsObject_SettingsStore
+from eventyay.base.settings import GlobalSettingsObject
 from eventyay.common.consts import KEY_SOCIAL_KEEP_LOGGED_IN
 from eventyay.control.permissions import AdministratorPermissionRequiredMixin
 
-from .oidc import OIDC, is_valid_issuer, oidc_app_defaults, oidc_provider_id
+from .oidc import MANAGED_APP_ID, OIDC, is_valid_issuer, oidc_app_fields, oidc_provider_id
 from .schemas.login_providers import LoginProviders
 from .schemas.oauth2_params import OAuth2Params
 
@@ -58,7 +57,9 @@ class OAuthLoginView(View):
             request.session.pop(KEY_SOCIAL_KEEP_LOGGED_IN, None)
         client_id = provider_config.get('client_id')
         adapter = get_adapter()
-        provider_instance = adapter.get_provider(request, provider, client_id=client_id)
+        # The managed OIDC app is looked up by its exact registration, not by the shared provider type.
+        app_key = oidc_provider_id(provider_config['issuer'], client_id) if provider == OIDC else provider
+        provider_instance = adapter.get_provider(request, app_key, client_id=client_id)
 
         login_url = provider_instance.get_login_url(request)
         return redirect(login_url)
@@ -94,57 +95,66 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
         DISABLED = 'disabled'
         CREDENTIALS = 'credentials'
 
-    @staticmethod
-    def set_initial_state(raw):
-        """Fill in provider defaults without writing to the settings store."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.gs = GlobalSettingsObject()
+        self.set_initial_state()
+
+    def set_initial_state(self):
+        """
+        Validate and normalize the login providers stored in global settings.
+
+        Pydantic fills in defaults for missing keys (e.g. an empty ``{}``
+        becomes the full three-provider schema). When the normalised result
+        differs from what is stored, it is written back so that
+        ``get_context_data`` and the template see the complete provider list.
+
+        On a ``ValidationError`` we log and leave the existing DB row
+        unchanged rather than silently overwriting with all-disabled defaults,
+        which would wipe out the admin's configuration.
+        """
+        raw = self.gs.settings.get('login_providers', as_type=dict)
         try:
-            return LoginProviders.model_validate(raw or {}).model_dump()
-        except ValidationError:
-            logger.error('login_providers settings failed validation (not overwriting)')
-            return None
+            validated = LoginProviders.model_validate(raw or {})
+        except ValidationError as e:
+            logger.error(
+                'login_providers settings failed validation (not overwriting): %s', e
+            )
+            return
+        normalized = validated.model_dump()
+        if raw != normalized:
+            self.gs.settings.set('login_providers', normalized)
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        raw = GlobalSettingsObject().settings.get('login_providers', as_type=dict)
-        login_providers = self.set_initial_state(raw) or raw or {}
+        login_providers = self.gs.settings.get('login_providers', as_type=dict)
         context['login_providers'] = login_providers
         context['any_preferred'] = any(
             p.get('state', False) and p.get('is_preferred', False) for p in login_providers.values()
         )
         context['tickets_domain'] = urljoin(settings.SITE_URL, settings.BASE_PATH).rstrip('/')
-        if issuer := (login_providers.get(OIDC) or {}).get('issuer'):
-            callback = reverse('openid_connect_callback', kwargs={'provider_id': oidc_provider_id(issuer)})
+        oidc = login_providers.get(OIDC) or {}
+        if oidc.get('issuer') and oidc.get('client_id'):
+            provider_id = oidc_provider_id(oidc['issuer'], oidc['client_id'])
+            callback = reverse('openid_connect_callback', kwargs={'provider_id': provider_id})
             context['oidc_callback_url'] = build_absolute_uri(self.request, callback)
         return context
 
+    # Settings and the managed SocialApp change together or not at all.
     @transaction.atomic
     def post(self, request, *args, **kwargs):
-        # The unique key also serializes initial creation. Read the locked row directly
-        # so a prior cached settings read cannot hide a concurrent administrator's save.
-        row, _created = GlobalSettingsObject_SettingsStore.objects.select_for_update().get_or_create(
-            key='login_providers', defaults={'value': '{}'},
-        )
-        stored = json.loads(row.value)
-        login_providers = self.set_initial_state(stored)
-        if login_providers is None:
-            messages.error(request, _('The saved login provider settings are invalid.'))
-            return redirect(self.get_success_url())
+        login_providers = self.gs.settings.get('login_providers', as_type=dict)
         setting_state = request.POST.get('save_credentials', '').lower()
 
         self._apply_preferred_provider(request, login_providers)
 
         for provider in LoginProviders.model_fields.keys():
-            if provider == OIDC:
-                self.update_oidc(request, login_providers.setdefault(OIDC, {}), setting_state)
-            elif setting_state == self.SettingState.CREDENTIALS:
+            if setting_state == self.SettingState.CREDENTIALS:
                 self.update_credentials(request, provider, login_providers)
             else:
                 self.update_provider_state(request, provider, login_providers)
 
-        if login_providers != stored:
-            row.value = json.dumps(login_providers)
-            row.save(update_fields=['value'])
-            transaction.on_commit(GlobalSettingsObject().settings.flush)
+        self.gs.settings.set('login_providers', login_providers)
         return redirect(self.get_success_url())
 
     def _apply_preferred_provider(self, request, login_providers):
@@ -177,6 +187,9 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
     def update_credentials(self, request, provider, login_providers):
         client_id_value = request.POST.get(f'{provider}_client_id', '')
         secret_value = request.POST.get(f'{provider}_secret', '')
+        if provider == OIDC:
+            update_oidc_registration(request, login_providers[OIDC], client_id_value, secret_value)
+            return
 
         if client_id_value and secret_value:
             login_providers[provider]['client_id'] = client_id_value
@@ -195,6 +208,9 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
         if setting_state in [s.value for s in self.SettingState]:
             # Ensure provider dict exists
             provider_config = login_providers.setdefault(provider, {})
+            oidc_app = managed_oidc_app(request) if provider == OIDC else None
+            if provider == OIDC and oidc_app is None:
+                return
 
             is_enabled = setting_state == self.SettingState.ENABLED
             provider_config['state'] = is_enabled
@@ -203,12 +219,19 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
                 # Clear preferred flag when disabling the provider
                 provider_config['is_preferred'] = False
                 # Remove SocialApp so the provider cannot be used via allauth URLs
-                SocialApp.objects.filter(provider=provider).delete()
+                if oidc_app is not None:
+                    if oidc_app.pk:
+                        oidc_app.delete()
+                else:
+                    SocialApp.objects.filter(provider=provider).delete()
             else:
                 # When enabling, if we already have stored credentials, ensure SocialApp exists
                 client_id = provider_config.get('client_id')
                 secret = provider_config.get('secret')
-                if client_id and secret:
+                if oidc_app is not None:
+                    if client_id and secret and provider_config.get('issuer'):
+                        save_oidc_app(oidc_app, provider_config)
+                elif client_id and secret:
                     SocialApp.objects.update_or_create(
                         provider=provider,
                         defaults={
@@ -217,38 +240,38 @@ class SocialLoginView(AdministratorPermissionRequiredMixin, TemplateView):
                         },
                     )
 
-    def update_oidc(self, request, config, setting_state):
-        """An active SocialApp exists only while enabled with a complete, valid configuration."""
-        action = request.POST.get(f'{OIDC}_login', '').lower()
-        if action == self.SettingState.DISABLED:
-            config.update(state=False, is_preferred=False)
-            SocialApp.objects.filter(provider=OIDC).delete()  # account links are kept
-            return
-        previous_app = oidc_app_defaults(config) if config.get('state') else None
-        if setting_state == self.SettingState.CREDENTIALS:
-            issuer = request.POST.get(f'{OIDC}_issuer', config.get('issuer', ''))
-            client_id = request.POST.get(f'{OIDC}_client_id', config.get('client_id', ''))
-            registration_changed = (issuer, client_id) != (config['issuer'], config['client_id'])
-            if config.get('state') and registration_changed:
-                messages.error(request, _('Disable OpenID Connect before changing the issuer or client ID.'))
-                return
-            if issuer and not is_valid_issuer(issuer):
-                messages.error(request, _('Enter an HTTPS issuer URL without query or fragment.'))
-                return
-            config.update(issuer=issuer, client_id=client_id)
-            config['label'] = request.POST.get(f'{OIDC}_label', config.get('label', '')).strip()[:40]
-            config['secret'] = request.POST.get(f'{OIDC}_secret') or ('' if registration_changed else config['secret'])
-        elif action == self.SettingState.ENABLED:
-            if not (is_valid_issuer(config.get('issuer', '')) and config.get('client_id') and config.get('secret')):
-                messages.error(request, _('Save the issuer URL, client ID and secret before enabling OpenID Connect.'))
-                return
-            config['state'] = True
-        else:
-            return
-        if config.get('state'):
-            app = oidc_app_defaults(config)
-            if action == self.SettingState.ENABLED or app != previous_app:
-                SocialApp.objects.update_or_create(provider=OIDC, defaults=app)
-
     def get_success_url(self) -> str:
         return reverse('plugins:socialauth:admin.global.social.auth.settings')
+
+
+def managed_oidc_app(request: HttpRequest) -> SocialApp | None:
+    """The managed OIDC SocialApp (unsaved if none exists), or None if several match: never guess which."""
+    apps = list(SocialApp.objects.filter(provider=OIDC, provider_id__regex=MANAGED_APP_ID)[:2])
+    if len(apps) > 1:
+        messages.error(request, _('Several OpenID Connect apps exist. Remove the duplicates before changing settings.'))
+        return None
+    return apps[0] if apps else SocialApp(provider=OIDC)
+
+
+def save_oidc_app(app: SocialApp, config: dict) -> None:
+    for field, value in oidc_app_fields(config).items():
+        setattr(app, field, value)
+    app.save()
+
+
+def update_oidc_registration(request: HttpRequest, config: dict, client_id: str, secret: str) -> None:
+    issuer = request.POST.get(f'{OIDC}_issuer', '')
+    if not (issuer or client_id or secret):
+        return  # OpenID Connect fields were not submitted
+    # The saved secret is never rendered and is kept only for the registration it was issued for.
+    if (issuer, client_id) == (config.get('issuer'), config.get('client_id')):
+        secret = secret or config.get('secret', '')
+    if not (is_valid_issuer(issuer) and client_id and secret):
+        messages.error(request, _('Enter an HTTPS issuer URL without query or fragment, a client ID and a secret.'))
+        return
+    app = managed_oidc_app(request)
+    if app is None:
+        return
+    label = request.POST.get(f'{OIDC}_label', '').strip()[:40]
+    config.update(issuer=issuer, client_id=client_id, secret=secret, label=label)
+    save_oidc_app(app, config)
